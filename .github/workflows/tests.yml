@@ -1,0 +1,39 @@
+name: Gauge reader tests
+
+# Runs on every push that touches the reader. The Lambda is deployed by hand
+# (scripts/deploy_gauge_reader.sh, which runs the same tests and refuses to
+# deploy on a failure); this is the record that main was green.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - ".github/workflows/tests.yml"
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: python -m unittest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install boto3 pytz requests pillow
+
+      - name: Run tests
+        env:
+          AWS_DEFAULT_REGION: us-east-2
+        run: python -m unittest discover -s tests -v

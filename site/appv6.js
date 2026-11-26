@@ -181,7 +181,16 @@ async function loadGauge() {
       const ageH = d.read_at_iso
         ? (Date.now() - new Date(d.read_at_iso).getTime()) / 3600000
         : null;
-      if (d.unread && d.unread.photo_time) {
+      if (d.unread && d.unread.photo_time && d.unread.kind === "held" && d.unread.held_level != null) {
+        // The reader read a newer photo and did not believe the result: it
+        // is further from the last reading than the river moves in that
+        // time, or the flow gauge downstream did not move with it. It is
+        // read again every run and published once the flow agrees.
+        text += " · a newer photo (" + d.unread.photo_time + ") read "
+          + parseFloat(d.unread.held_level).toFixed(1)
+          + " ft, which the river's flow does not back up yet, so it is not shown — check the photos below";
+        readAt.style.color = "#f97316";
+      } else if (d.unread && d.unread.photo_time) {
         // The reader found a newer photo and could not read a level from it
         // (staff under water, glare, fog on the lens). The number above is
         // older than the newest photo in the gallery; say so.

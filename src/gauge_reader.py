@@ -98,6 +98,12 @@ Revised 2026-11-26, ahead of the first storm with the Truss as the only camera:
   * When there are new photos and none can be read, the published JSON is
     marked ("unread") so the page can say so instead of showing an old
     number as if it were current.
+
+  * A reading the river could not have produced is held, not published.
+    See check_plausibility: at 11:04 that morning 1.9 ft went on the page,
+    0.8 ft above the reading from 96 minutes earlier, with the flow gauge
+    downstream up 1%. It had been published "at low confidence", which on a
+    phone looked like any other number.
 """
 
 import os
@@ -1357,8 +1363,9 @@ def confidence_from_spread(spread, n):
 
 MIN_KEPT = int(os.environ.get("MIN_KEPT", "2"))
 
-# A day-to-day change bigger than JUMP_FT while USGS flow changed by less
-# than JUMP_FLOW_FRACTION is published at low confidence (see main()).
+# A change bigger than JUMP_FT from the last trusted reading, without the
+# USGS flow having moved JUMP_FLOW_FRACTION the same way, is not published
+# (see check_plausibility).
 JUMP_FT = float(os.environ.get("JUMP_FT", "0.5"))
 # Bumped when readings stop being comparable with the previous run's (a
 # new detector, a new calibration). The jump check only compares like with
@@ -1893,24 +1900,176 @@ def write_gauge_json(payload):
     log.info("Wrote s3://%s/%s", OUTPUT_BUCKET, OUTPUT_KEY)
 
 
-def flag_unread(previous, window, reason):
+# -- Plausibility gate --------------------------------------------------------
+#
+# The staff is read from one column of pixels, and the ways that goes wrong
+# (a wet band, a reflection edge) all produce a number that is steady, sharp
+# and wrong by half a foot or more. More frames do not help: on 2026-11-15
+# five in a row read the band top. What does help is that the river is not
+# free to do what the misreading says it did.
+#
+#   * It does not move a foot in an hour. In the three largest storms of the
+#     past year (peaks of 4,010, 5,300 and 5,010 cfs at Underwood, Dec 2025
+#     and Mar 2026) the fastest hour was a 17% rise in flow, about 0.5 ft of
+#     stage there and less than that here by the readings we have.
+#
+#   * It does not rise or fall half a foot here without the flow at
+#     Underwood, six miles down, moving the same way. Around 1 ft on the
+#     staff, 25% more flow is about 0.4 ft (430 cfs read 1.0, 527 read 1.4).
+#
+# A reading that breaks either rule against the last trusted reading (the
+# "baseline": the last one published at medium or high confidence) is not
+# published. The page keeps the old number and says a newer photo read X but
+# was not believed; the photos stay new, so every run re-reads them against
+# the current flow, and a real rise is published as soon as Underwood shows
+# it (the flood wave takes an hour or two to get there). In a storm with a
+# photo every hour or so the steps are under half a foot and nothing is held.
+#
+# The baseline itself can be wrong. If it is, every correct reading after it
+# looks like a jump and the page would stay stuck on the bad number. So a
+# reading that fits what this flow has read before (three or more trusted
+# readings in the history at flows within 10%, median within 0.3 ft) is
+# published whatever the baseline says.
+
+MAX_RATE_FT_PER_H = float(os.environ.get("MAX_RATE_FT_PER_H", "1.0"))
+RATING_FLOW_BAND = float(os.environ.get("RATING_FLOW_BAND", "0.10"))
+RATING_MIN_READINGS = int(os.environ.get("RATING_MIN_READINGS", "3"))
+RATING_AGREE_FT = float(os.environ.get("RATING_AGREE_FT", "0.3"))
+# History entries carry reader_version from 2026-11-26. Before that, the
+# ones from this date on were read by the current detector and calibration.
+HISTORY_TRUSTED_FROM = os.environ.get("HISTORY_TRUSTED_FROM", "2026-11-17")
+# Publish anyway (at low confidence, with the reason in the notes). For a
+# person who has looked at the photo and knows the reading is right.
+FORCE_PUBLISH = os.environ.get("FORCE_PUBLISH", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def read_history():
+    try:
+        obj = s3.get_object(Bucket=OUTPUT_BUCKET, Key=HISTORY_KEY)
+        history = json.loads(obj["Body"].read())
+        return history if isinstance(history, list) else []
+    except Exception:
+        return []
+
+
+def levels_at_similar_flow(history, cfs):
+    """Trusted past readings taken at a flow within RATING_FLOW_BAND of cfs."""
+    out = []
+    for e in history or []:
+        if not isinstance(e, dict) or e.get("confidence") not in ("high", "medium"):
+            continue
+        current = (e.get("reader_version") == READER_VERSION
+                   or (e.get("reader_version") is None
+                       and str(e.get("read_at_iso") or "")[:10] >= HISTORY_TRUSTED_FROM))
+        q, lvl = e.get("usgs_cfs"), e.get("level")
+        if not current or not q or lvl is None:
+            continue
+        if abs(q / cfs - 1.0) <= RATING_FLOW_BAND:
+            out.append(float(lvl))
+    return out
+
+
+def baseline_photo_time(previous):
+    """Camera time of the newest photo behind the baseline reading, or None."""
+    stamp = previous.get("baseline_photo_stamp")
+    if not stamp and previous.get("baseline_read_at_iso") == previous.get("read_at_iso"):
+        stamp = previous.get("newest_image_stamp")       # written before the field existed
+    if stamp:
+        try:
+            return datetime.strptime(str(stamp), STAMP_FMT)
+        except ValueError:
+            pass
+    iso = previous.get("baseline_read_at_iso")
+    if iso:
+        try:        # the run that read it, in camera (Pacific) time: close enough
+            return datetime.fromisoformat(iso).astimezone(PACIFIC).replace(tzinfo=None)
+        except ValueError:
+            pass
+    return None
+
+
+def check_plausibility(level, photo_ts, cfs, previous, history=None):
     """
-    There are new photos and none of them could be read. The published
-    reading stays as it is (its number, its read time, its cutoff, so the
-    same photos are tried again next run), with an "unread" note naming the
-    newest photo, and the page says a newer photo could not be read. Without
-    it the page shows the last number as if nothing had happened since:
-    above about 6 ft the staff is under water and nothing can be read, which
-    is exactly when people are looking. Returns True if the note was written.
+    None if this reading may be published. Otherwise a dict: "rule" ("rate"
+    or "flow"), "why" (for the log and the notes), and the numbers behind it.
+    history is a list of history entries or a function returning one; it is
+    only consulted when a rule has been broken.
+    """
+    base_level = previous.get("baseline_level", previous.get("level"))
+    base_cfs = previous.get("baseline_cfs", previous.get("usgs_cfs"))
+    if base_level is None or previous.get("reader_version") != READER_VERSION:
+        return None                         # nothing comparable to judge against
+    jump = float(level) - float(base_level)
+    if abs(jump) <= JUMP_FT:
+        return None
+
+    verdict = None
+    base_ts = baseline_photo_time(previous)
+    hours = None
+    if base_ts is not None and photo_ts is not None:
+        hours = max(abs((photo_ts - base_ts).total_seconds()) / 3600.0, 1.0 / 6.0)
+        if abs(jump) / hours > MAX_RATE_FT_PER_H:
+            verdict = {"rule": "rate",
+                       "why": (f"{level:.1f} ft is {jump:+.2f} ft from the last trusted reading "
+                               f"({float(base_level):.1f} ft) {hours:.1f} h earlier: "
+                               f"{abs(jump) / hours:.1f} ft an hour, and the river does not move "
+                               f"more than {MAX_RATE_FT_PER_H:g}")}
+    if verdict is None and cfs and base_cfs:
+        flow_change = cfs / base_cfs - 1.0
+        need = JUMP_FLOW_FRACTION
+        same_way = (flow_change >= need) if jump > 0 else (flow_change <= -need / (1.0 + need))
+        if not same_way:
+            verdict = {"rule": "flow", "flow_change": round(flow_change, 3),
+                       "why": (f"{level:.1f} ft is {jump:+.2f} ft from the last trusted reading "
+                               f"({float(base_level):.1f} ft) while USGS flow moved {flow_change:+.0%}; "
+                               f"a wet band on the staff may be reading as the waterline")}
+    if verdict is None:
+        return None
+
+    # A wrong baseline must not lock out right readings: believe one that
+    # fits what this flow has read before.
+    if cfs:
+        past = levels_at_similar_flow(history() if callable(history) else history, cfs)
+        if len(past) >= RATING_MIN_READINGS:
+            usual = statistics.median(past)
+            if abs(float(level) - usual) <= RATING_AGREE_FT:
+                log.info("Reading %.1f ft breaks the %s rule against the %.1f ft baseline, but %d "
+                         "earlier readings near %.0f cfs put the staff at %.1f ft — publishing.",
+                         level, verdict["rule"], float(base_level), len(past), cfs, usual)
+                return None
+
+    verdict.update({"level": level, "baseline_level": float(base_level), "jump": round(jump, 2),
+                    "hours": round(hours, 2) if hours is not None else None})
+    return verdict
+
+
+def flag_unread(previous, window, reason, held=None):
+    """
+    There are new photos and the page's number does not come from them:
+    either none could be read, or (held: the verdict from
+    check_plausibility) they were read and the reading was not believed.
+
+    The published reading stays as it is (its number, its read time, its
+    cutoff, so the same photos are tried again next run), with an "unread"
+    note naming the newest photo, and the page says so. Without it the page
+    shows the last number as if nothing had happened since: above about
+    6 ft the staff is under water and nothing can be read, which is exactly
+    when people are looking. Returns True if the note was written.
     """
     newest_key, newest_ts = window[0]
     stamp = newest_ts.strftime(STAMP_FMT)
     if previous.get("level") is None:
         return False
-    if (previous.get("unread") or {}).get("stamp") == stamp:
+    kind = "held" if held else "unreadable"
+    said = previous.get("unread") or {}
+    if (said.get("stamp") == stamp and said.get("kind", "unreadable") == kind
+            and said.get("held_level") == (held or {}).get("level")):
         return False                       # already said so for this photo
     note = {
         "stamp": stamp,
+        "kind": kind,
+        "held_level": (held or {}).get("level"),
+        "rule": (held or {}).get("rule"),
         "photo_timestamp": newest_ts.strftime("%b %d, %Y at %-I:%M %p"),
         "photo_time": newest_ts.strftime("%-I:%M %p"),
         "image_url": image_url_for_key(newest_key),
@@ -1932,8 +2091,9 @@ def flag_unread(previous, window, reason):
 def main():
     """
     One run. Returns "published" when a new reading was written, "unread"
-    when new photos were found but none could be read (and the page was told
-    so), and None when nothing changed.
+    when new photos were found but none could be read, "held" when they
+    were read and the reading was not believed (the page is told in both
+    cases), and None when nothing changed.
     """
     if not os.environ.get("ANTHROPIC_API_KEY"):
         log.info("No ANTHROPIC_API_KEY — calibrated cameras only; a camera without a "
@@ -1981,6 +2141,16 @@ def main():
     newest_stamp = photo_ts.strftime(STAMP_FMT)
     now_pacific = datetime.now(PACIFIC)
 
+    # Before anything is written (the close-up included): could the river
+    # have done this? See the notes above check_plausibility.
+    usgs = fetch_usgs()
+    cfs = usgs.get("usgs_cfs")
+    doubt = check_plausibility(result["level"], photo_ts, cfs, previous, read_history)
+    if doubt and not FORCE_PUBLISH:
+        log.warning("Not publishing: %s. Leaving the reading in %s unchanged; these photos "
+                    "will be read again next run against the flow then.", doubt["why"], OUTPUT_KEY)
+        return "held" if flag_unread(previous, window, doubt["why"], held=doubt) else None
+
     # The page's trend arrow is this reading against "previous_level". With a
     # run per new photo, the previous run is usually an hour ago and would
     # show "stable" all through a slow rise, so the comparison is held at
@@ -2016,39 +2186,31 @@ def main():
         "read_at_iso": now_pacific.isoformat(),
         "reader_version": READER_VERSION,
     }
-    payload.update(fetch_usgs())
+    payload.update(usgs)
     payload.update(build_closeup(result.get("closest")))
     payload["summary"] = reader_summary(result)
 
-    # A real jump at Husum shows up at Underwood too. A big change in the
-    # staff reading while the USGS flow barely moved is the signature of a
-    # wet band on the staff being read as the waterline (2026-11-10), so it
-    # is published at low confidence rather than as fact. The comparison is
-    # against the last reading that was not itself low confidence (the
-    # "baseline"), so a band that lasts several days stays flagged until
-    # the flow agrees with the staff again.
-    base_level = previous.get("baseline_level", prev_level)
-    base_cfs = previous.get("baseline_cfs", previous.get("usgs_cfs"))
-    cfs = payload.get("usgs_cfs")
-    comparable = previous.get("reader_version") == READER_VERSION
-    if comparable and base_level is not None and base_cfs and cfs:
-        jump = payload["level"] - base_level
-        flow_change = cfs / base_cfs - 1.0
-        if abs(jump) > JUMP_FT and abs(flow_change) < JUMP_FLOW_FRACTION:
-            log.warning("Level moved %+.2f ft from the %.1f ft baseline while USGS flow moved "
-                        "%+.0f%% — publishing at low confidence.", jump, base_level, flow_change * 100)
-            payload["confidence"] = "low"
-            payload["notes"] = (f"{payload['notes']} | level moved {jump:+.2f} ft from {base_level:.1f} "
-                                f"while USGS flow moved {flow_change:+.0%}; a wet band on the staff "
-                                f"may be reading as the waterline")
+    # The baseline is the last reading published at medium or high
+    # confidence, with the flow and the photo time it was taken at; the next
+    # reading is judged against it. One forced through the gate is published
+    # at low confidence and never becomes the baseline.
+    if doubt:
+        log.warning("FORCE_PUBLISH is set — publishing at low confidence although: %s", doubt["why"])
+        payload["confidence"] = "low"
+        payload["notes"] = f"{payload['notes']} | {doubt['why']}"
     if payload["confidence"] in ("high", "medium") and cfs:
         payload["baseline_level"] = payload["level"]
         payload["baseline_cfs"] = cfs
         payload["baseline_read_at_iso"] = payload["read_at_iso"]
+        payload["baseline_photo_stamp"] = newest_stamp
     else:
-        for k in ("baseline_level", "baseline_cfs", "baseline_read_at_iso"):
+        for k in ("baseline_level", "baseline_cfs", "baseline_read_at_iso", "baseline_photo_stamp"):
             if previous.get(k) is not None:
                 payload[k] = previous[k]
+        if payload.get("baseline_photo_stamp") is None and previous.get("baseline_level") is not None:
+            bt = baseline_photo_time(previous)
+            if bt is not None:
+                payload["baseline_photo_stamp"] = bt.strftime(STAMP_FMT)
 
     if DRY_RUN:
         log.info("DRY_RUN — would have written husumGauge.json and appended history.")
@@ -2063,6 +2225,7 @@ def main():
         "high": payload["high"],
         "spread": payload["spread"],
         "confidence": payload["confidence"],
+        "reader_version": READER_VERSION,
         "readings": payload["readings"],
         "samples": payload["samples"],
         "cameras": payload["cameras"],

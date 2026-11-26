@@ -1,0 +1,373 @@
+"""
+Checks for the Husum gauge reader. Run from the repo root:
+
+    python -m unittest discover -s tests -v
+
+scripts/deploy_gauge_reader.sh runs them and will not deploy if one fails.
+
+Three kinds:
+
+  * Known frames. Real photos (fetched from the public image bucket and
+    cached) whose level is known, including the two that have gone wrong on
+    the page: the wet-staff frame of 2026-11-26 10:59 that was published as
+    1.9 ft on a river at 1.1, and a sun-glare frame that must be skipped.
+
+  * High water. There is no footage of the staff in flood, so the water is
+    raised synthetically in a real frame and the reader must follow it.
+
+  * The plausibility gate and a whole run against a fake bucket: what gets
+    published, what is held, and what the page is told.
+"""
+
+import io
+import json
+import logging
+import os
+import random
+import sys
+import tempfile
+import unittest
+from datetime import datetime
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-2")
+os.environ.pop("ANTHROPIC_API_KEY", None)
+logging.disable(logging.CRITICAL)
+
+import requests                      # noqa: E402
+from PIL import Image                # noqa: E402
+
+from src import gauge_reader as g    # noqa: E402
+
+TRUSS = "016578004123334"
+DRY = f"{TRUSS}-94-4-11252026155848-V-SYFW00294.jpg"     # 2026-11-25 15:58, dry staff, 0.98 ft
+FOG = f"{TRUSS}-91-3-11262026092337-C-SYFW00297.jpg"     # 2026-11-26 09:23, fog, wet staff
+WET = f"{TRUSS}-88-4-11262026105931-OD-SYFW00312.jpg"    # 2026-11-26 10:59, the 1.9 ft misread
+GLARE = f"{TRUSS}-99-4-11252026092439-C-SYFW00283.jpg"   # 2026-11-25 09:24, sun on the wall
+
+CACHE = os.path.join(tempfile.gettempdir(), "gorgegauge-test-frames")
+
+
+def frame(name):
+    """Bytes of a real camera frame, downloaded once."""
+    os.makedirs(CACHE, exist_ok=True)
+    path = os.path.join(CACHE, name)
+    if not os.path.exists(path):
+        resp = requests.get(f"{g.PUBLIC_IMAGE_BASE}/{g.SOURCE_PREFIX}{name}", timeout=60)
+        resp.raise_for_status()
+        with open(path, "wb") as f:
+            f.write(resp.content)
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def flooded(name, level, surface_row):
+    """
+    The frame with flat, muddy, unreflecting water from `level` ft down:
+    what a storm puts in front of the staff. surface_row is where the water
+    is in the real frame (only used to register the calibration).
+    """
+    img = Image.open(io.BytesIO(frame(name))).convert("RGB")
+    cal = g.calibration_for(TRUSS, img.size)
+    dy, _ = g.register_frame(frame(name), cal)
+    cal = g.shift_calibration(cal, dy)
+    top = int(round(cal["a"] + cal["b"] * level))
+    rnd = random.Random(1)
+    px = img.load()
+    for y in range(top, img.size[1] - 20):
+        for x in range(480, 620):
+            n = rnd.randint(-14, 14)
+            px[x, y] = (150 + n, 135 + n, 112 + n)
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=85)
+    return out.getvalue()
+
+
+class KnownFrames(unittest.TestCase):
+
+    def test_dry_staff(self):
+        r = g.read_one(frame(DRY), TRUSS)
+        self.assertAlmostEqual(r["level"], 0.98, delta=0.05)
+        self.assertEqual(r["confidence"], "high")
+
+    def test_fog(self):
+        r = g.read_one(frame(FOG), TRUSS)
+        self.assertAlmostEqual(r["level"], 1.06, delta=0.06)
+
+    def test_wet_staff_is_not_read_at_the_band_top(self):
+        # Published as 1.9 ft at 11:04 on 2026-11-26. The dark band under
+        # the 2 ft numeral is wet board, not water; the water is at 1.1.
+        r = g.read_one(frame(WET), TRUSS)
+        self.assertLess(r["level"], 1.3, "the wet band's top edge (1.92 ft) was read as the waterline")
+        self.assertAlmostEqual(r["level"], 1.10, delta=0.08)
+        self.assertTrue(r["under_wet_band"])
+
+    def test_glare_frame_is_skipped(self):
+        with self.assertRaises(ValueError):
+            g.read_one(frame(GLARE), TRUSS)
+
+    def test_camera_without_calibration_is_skipped_without_a_model_key(self):
+        with self.assertRaises(ValueError):
+            g.read_one(frame(DRY), "000000000000000")
+
+
+class HighWater(unittest.TestCase):
+
+    def test_follows_the_water_up_the_staff(self):
+        # 4.5 and 5.5 ft put the lower registration rows under water; before
+        # 2026-11-26 every frame above about 3.7 ft was rejected.
+        for level in (1.5, 2.5, 3.5, 4.5, 5.5):
+            with self.subTest(level=level):
+                r = g.read_one(flooded(DRY, level, 376), TRUSS)
+                self.assertAlmostEqual(r["level"], level, delta=0.1)
+
+    def test_partial_registration_is_never_high_confidence(self):
+        r = g.read_one(flooded(DRY, 4.5, 376), TRUSS)
+        self.assertIsNotNone(r["registration_rows"])
+        self.assertNotEqual(r["confidence"], "high")
+
+    def test_staff_under_water_is_unreadable_not_misread(self):
+        with self.assertRaises(ValueError):
+            g.read_one(flooded(DRY, 6.6, 376), TRUSS)
+
+
+def baseline(level, cfs, stamp, version=None):
+    return {"level": level, "baseline_level": level, "baseline_cfs": cfs,
+            "baseline_photo_stamp": stamp, "newest_image_stamp": stamp,
+            "reader_version": g.READER_VERSION if version is None else version}
+
+
+def at(stamp):
+    return datetime.strptime(stamp, g.STAMP_FMT)
+
+
+class Plausibility(unittest.TestCase):
+
+    def test_the_misread_of_2026_11_26_is_held(self):
+        # 1.1 ft from the 9:23 photo at 508 cfs; 96 minutes later 1.9 at 514.
+        prev = baseline(1.1, 508.0, "11262026092337")
+        doubt = g.check_plausibility(1.9, at("11262026105931"), 514.0, prev, [])
+        self.assertIsNotNone(doubt)
+        self.assertEqual(doubt["rule"], "flow")
+
+    def test_a_foot_in_an_hour_is_held_whatever_the_flow_says(self):
+        prev = baseline(1.5, 600.0, "11262026120000")
+        doubt = g.check_plausibility(2.6, at("11262026123000"), 900.0, prev, [])
+        self.assertEqual(doubt["rule"], "rate")
+
+    def test_small_steps_pass(self):
+        prev = baseline(1.1, 508.0, "11262026092337")
+        self.assertIsNone(g.check_plausibility(1.5, at("11262026105931"), 514.0, prev, []))
+
+    def test_a_storm_rise_the_flow_confirms_passes(self):
+        # Overnight: 1.1 ft at 508 cfs, 2.5 ft the next morning at 1,050.
+        prev = baseline(1.1, 508.0, "11262026155800")
+        self.assertIsNone(g.check_plausibility(2.5, at("11272026092400"), 1050.0, prev, []))
+
+    def test_a_rise_the_flow_has_not_shown_yet_is_held_then_released(self):
+        prev = baseline(1.1, 508.0, "11262026090000")
+        self.assertIsNotNone(g.check_plausibility(1.8, at("11262026130000"), 560.0, prev, []))
+        self.assertIsNone(g.check_plausibility(1.8, at("11262026130000"), 660.0, prev, []))
+
+    def test_a_drop_needs_the_flow_to_drop(self):
+        prev = baseline(2.4, 1000.0, "11262026090000")
+        self.assertIsNotNone(g.check_plausibility(1.6, at("11262026150000"), 980.0, prev, []))
+        self.assertIsNone(g.check_plausibility(1.6, at("11262026150000"), 760.0, prev, []))
+
+    def test_level_up_with_flow_down_is_held(self):
+        prev = baseline(1.1, 600.0, "11262026090000")
+        self.assertIsNotNone(g.check_plausibility(1.9, at("11262026150000"), 420.0, prev, []))
+
+    def test_without_flow_only_the_rate_rule_applies(self):
+        prev = baseline(1.1, 508.0, "11262026090000")
+        self.assertIsNone(g.check_plausibility(1.9, at("11262026150000"), None, prev, []))
+        self.assertIsNotNone(g.check_plausibility(1.9, at("11262026093000"), None, prev, []))
+
+    def test_a_reading_from_another_reader_version_is_not_judged(self):
+        prev = baseline(1.1, 508.0, "11262026092337", version=g.READER_VERSION - 1)
+        self.assertIsNone(g.check_plausibility(1.9, at("11262026105931"), 514.0, prev, []))
+
+    def test_a_wrong_baseline_does_not_lock_out_a_right_reading(self):
+        # The page is stuck on a bad 1.9. The next photo reads 1.1 at the
+        # same flow, where the history has always read about 1.1.
+        prev = baseline(1.9, 514.0, "11262026105931")
+        history = [{"level": 1.1, "usgs_cfs": q, "confidence": "high",
+                    "reader_version": g.READER_VERSION} for q in (478.0, 508.0, 520.0)]
+        self.assertIsNone(g.check_plausibility(1.1, at("11262026113000"), 514.0, prev, history))
+        self.assertIsNotNone(g.check_plausibility(1.1, at("11262026113000"), 514.0, prev, []))
+
+    def test_history_does_not_release_a_reading_that_does_not_fit_it(self):
+        prev = baseline(1.1, 508.0, "11262026092337")
+        history = [{"level": 1.1, "usgs_cfs": q, "confidence": "high",
+                    "reader_version": g.READER_VERSION} for q in (478.0, 508.0, 520.0)]
+        self.assertIsNotNone(g.check_plausibility(1.9, at("11262026105931"), 514.0, prev, history))
+
+    def test_low_confidence_and_old_history_are_not_trusted(self):
+        history = [
+            {"level": 1.9, "usgs_cfs": 514.0, "confidence": "low", "reader_version": g.READER_VERSION},
+            {"level": 1.9, "usgs_cfs": 514.0, "confidence": "high", "read_at_iso": "2026-11-10T12:00:00-08:00"},
+            {"level": 1.1, "usgs_cfs": 514.0, "confidence": "high", "read_at_iso": "2026-11-20T12:00:00-08:00"},
+        ]
+        self.assertEqual(g.levels_at_similar_flow(history, 514.0), [1.1])
+
+
+class FakeS3:
+    """Enough of S3 for main(): a list of image keys and a dict of written objects."""
+
+    def __init__(self):
+        self.images = []
+        self.out = {}
+        self.puts = []
+
+    def get_paginator(self, _):
+        fake = self
+
+        class Pages:
+            def paginate(self, **kw):
+                return [{"Contents": [{"Key": k} for k in fake.images]}]
+        return Pages()
+
+    def get_object(self, Bucket, Key):
+        if Key not in self.out:
+            raise KeyError(Key)
+        return {"Body": io.BytesIO(self.out[Key])}
+
+    def put_object(self, Bucket, Key, Body, **kw):
+        self.out[Key] = Body
+        self.puts.append(Key)
+
+    def copy_object(self, **kw):
+        pass
+
+
+class WholeRun(unittest.TestCase):
+    """main() against a fake bucket, with the per-frame reading canned."""
+
+    def setUp(self):
+        self.s3 = FakeS3()
+        self.levels = {}
+        self.cfs = 508.0
+        self.saved = {k: getattr(g, k) for k in
+                      ("s3", "read_one", "fetch_image_bytes", "fetch_usgs", "build_closeup",
+                       "print", "FORCE_PUBLISH") if hasattr(g, k)}
+        g.s3 = self.s3
+        g.fetch_image_bytes = lambda key: key.encode()
+        g.fetch_usgs = lambda: {"usgs_cfs": self.cfs} if self.cfs else {}
+        g.build_closeup = lambda sample: {"closeup_taken": (sample or {}).get("taken")}
+        g.print = lambda *a, **k: None
+        g.FORCE_PUBLISH = False
+
+        def read_one(image_bytes, camera=None):
+            level = self.levels[image_bytes.decode()]
+            if level is None:
+                raise ValueError("pixel waterline unavailable: test")
+            return {"level": level, "method": "pixels", "confidence": "high", "notes": "test"}
+        g.read_one = read_one
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(g, k, v)
+        if "print" not in self.saved and hasattr(g, "print"):
+            del g.print
+
+    def photo(self, stamp, level):
+        key = f"{g.SOURCE_PREFIX}{TRUSS}-90-4-{stamp}-V-SYFW{len(self.s3.images) + 300:05d}.jpg"
+        self.s3.images.append(key)
+        self.levels[key] = level
+
+    def page(self):
+        return json.loads(self.s3.out[g.OUTPUT_KEY])
+
+    def history(self):
+        return json.loads(self.s3.out.get(g.HISTORY_KEY, b"[]"))
+
+    def test_the_morning_of_2026_11_26(self):
+        self.photo("11252026151657", 0.98)
+        self.photo("11252026155848", 0.98)
+        self.assertEqual(g.main(), "published")
+        self.assertEqual(self.page()["level"], 1.0)
+
+        self.assertIsNone(g.main(), "a run with no new photo must change nothing")
+
+        # One new photo: read on its own, not averaged with yesterday's.
+        self.photo("11262026092337", 1.06)
+        self.assertEqual(g.main(), "published")
+        page = self.page()
+        self.assertEqual(page["level"], 1.1)
+        self.assertEqual(page["images_analyzed"], 1)
+        self.assertEqual(page["closeup_taken"], "2026-11-26T09:23:37")
+        self.assertEqual(page["previous_level"], 1.0)
+
+        # The wet-band misread: 1.9 ft with the flow flat. Held.
+        self.cfs = 514.0
+        self.photo("11262026105931", 1.92)
+        entries = len(self.history())
+        self.assertEqual(g.main(), "held")
+        page = self.page()
+        self.assertEqual(page["level"], 1.1, "an implausible reading reached the page")
+        self.assertEqual(page["newest_image_stamp"], "11262026092337")
+        self.assertEqual(page["unread"]["kind"], "held")
+        self.assertEqual(page["unread"]["held_level"], 1.9)
+        self.assertEqual(page["unread"]["photo_time"], "10:59 AM")
+        self.assertEqual(len(self.history()), entries, "a held reading went into the history")
+
+        self.assertIsNone(g.main(), "the same held photo must not rewrite the page every run")
+
+        # The flow gauge catches up: it was a real rise after all.
+        self.cfs = 680.0
+        self.assertEqual(g.main(), "published")
+        page = self.page()
+        self.assertEqual(page["level"], 1.9)
+        self.assertNotIn("unread", page)
+        self.assertEqual(page["previous_level"], 1.0, "the trend must stay against yesterday")
+
+    def test_steady_storm_rise_is_never_held(self):
+        self.photo("11262026090000", 1.1)
+        self.assertEqual(g.main(), "published")
+        level, cfs = 1.1, 508.0
+        for hour in range(10, 17):
+            level += 0.3
+            cfs *= 1.12
+            self.cfs = cfs
+            self.photo(f"11262026{hour}0000", round(level, 2))
+            self.assertEqual(g.main(), "published", f"held a 0.3 ft/h rise at {hour}:00")
+        self.assertAlmostEqual(self.page()["level"], 3.2, delta=0.11)
+
+    def test_unreadable_photo_is_flagged_and_number_kept(self):
+        self.photo("11262026090000", 1.1)
+        g.main()
+        self.photo("11262026140000", None)
+        self.assertEqual(g.main(), "unread")
+        page = self.page()
+        self.assertEqual(page["level"], 1.1)
+        self.assertEqual(page["unread"]["kind"], "unreadable")
+        self.assertIsNone(g.main())
+
+    def test_force_publish_goes_out_at_low_confidence(self):
+        self.photo("11262026092337", 1.06)
+        g.main()
+        self.photo("11262026105931", 1.92)
+        g.FORCE_PUBLISH = True
+        self.assertEqual(g.main(), "published")
+        page = self.page()
+        self.assertEqual(page["level"], 1.9)
+        self.assertEqual(page["confidence"], "low")
+        self.assertIn("wet band", page["notes"])
+        self.assertEqual(page["baseline_level"], 1.1, "a forced reading became the baseline")
+
+    def test_stale_frames_do_not_vote(self):
+        # A late run with a whole day of photos: only the last three hours count.
+        self.photo("11252026155848", 0.98)
+        g.main()
+        self.cfs = 900.0
+        for stamp, level in (("11262026092337", 1.1), ("11262026114200", 1.4),
+                             ("11262026140000", 1.9), ("11262026155800", 2.2)):
+            self.photo(stamp, level)
+        self.assertEqual(g.main(), "published")
+        page = self.page()
+        self.assertEqual(page["images_analyzed"], 2)
+        self.assertGreaterEqual(page["level"], 1.9)
+
+
+if __name__ == "__main__":
+    unittest.main()

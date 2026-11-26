@@ -15,6 +15,7 @@
 #
 # Idempotent; run from the repo root with an admin profile:
 #   AWS_PROFILE=admin bash scripts/deploy_gauge_reader.sh
+# The reader's tests run first and a failure stops the deploy.
 # Build the package without touching AWS:
 #   BUILD_ONLY=1 bash scripts/deploy_gauge_reader.sh
 set -euo pipefail
@@ -30,7 +31,21 @@ SOURCE_BUCKET="gorgewhitewater"
 SOURCE_PREFIX="tactacam/Husum/"
 SITE_BUCKET="gorgegauge.com"
 PYTHON_VERSION="3.12"
-PIP="${PIP:-python3 -m pip}"
+if [ -z "${PYTHON:-}" ]; then
+  if [ -x venv/bin/python ]; then PYTHON="venv/bin/python"; else PYTHON="python3"; fi
+fi
+PIP="${PIP:-$PYTHON -m pip}"
+
+# ── Checks: nothing is built or deployed unless the reader's tests pass ───────
+# tests/test_gauge_reader.py reads real frames with known levels (including
+# the wet-staff frame that put 1.9 ft on the page on 2026-11-26), raises the
+# water synthetically, and runs the plausibility gate. There is no switch to
+# skip this.
+echo "→ Running tests..."
+if ! "$PYTHON" -m unittest discover -s tests 2>&1 | tail -4; then
+  echo "✗ Tests failed — not deploying."
+  exit 1
+fi
 
 # ── Package: the reader plus Pillow, requests and pytz built for Lambda ───────
 echo "→ Building package..."
