@@ -181,7 +181,13 @@ async function loadGauge() {
       const ageH = d.read_at_iso
         ? (Date.now() - new Date(d.read_at_iso).getTime()) / 3600000
         : null;
-      if (ageH != null && isFinite(ageH) && ageH > 36) {
+      if (d.unread && d.unread.photo_time) {
+        // The reader found a newer photo and could not read a level from it
+        // (staff under water, glare, fog on the lens). The number above is
+        // older than the newest photo in the gallery; say so.
+        text += " · a newer photo (" + d.unread.photo_time + ") could not be read — check the photos below";
+        readAt.style.color = "#f97316";
+      } else if (ageH != null && isFinite(ageH) && ageH > 36) {
         text += " · no new photos since";
         readAt.style.color = "#f97316";
       }

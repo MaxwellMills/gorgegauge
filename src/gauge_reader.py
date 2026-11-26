@@ -73,6 +73,31 @@ Revised 2026-11-14, the day the Truss camera (016578004123334) went in:
     number came from, enlarged, with the calibrated foot marks and the
     detected waterline drawn on. Readers can check the number against the
     picture without reading paint the camera cannot show them.
+
+Revised 2026-11-26, ahead of the first storm with the Truss as the only camera:
+
+  * The number follows the newest photo. Frames more than FRESH_HOURS older
+    than a camera's newest new frame do not vote, and a single new photo is
+    no longer topped up with the last one already read: on 2026-11-26 the
+    only new frame (9:23 AM, 1.06 ft) would have been outvoted by the
+    previous afternoon's 0.98 ft frame, leaving the page at 1.0 ft with
+    yesterday's close-up. The close-up is the newest frame that agrees with
+    the number.
+
+  * The reader is meant to run every few minutes (see handler and
+    scripts/deploy_gauge_reader.sh) and does nothing when there is no new
+    photo. GitHub's scheduler was firing the daily run 4 to 10 hours late.
+    "previous_level" is therefore the last reading from an earlier day, so
+    the trend on the page still means "since yesterday".
+
+  * A frame whose upper staff is partly under water is still registered, on
+    the part that is dry. Until now the registration needed the staff from
+    3.7 ft up to match, so from about 4 ft every frame was rejected and the
+    page would have frozen on its last low reading as the river peaked.
+
+  * When there are new photos and none can be read, the published JSON is
+    marked ("unread") so the page can say so instead of showing an old
+    number as if it were current.
 """
 
 import os
@@ -86,7 +111,6 @@ from urllib.parse import quote
 
 import boto3
 import requests
-import anthropic
 import pytz
 
 logging.basicConfig(level=logging.INFO)
@@ -101,10 +125,16 @@ OUTPUT_KEY     = os.environ.get("OUTPUT_KEY",     "husumGauge.json")
 HISTORY_KEY    = os.environ.get("HISTORY_KEY",    "husumGaugeHistory.json")
 
 IMAGE_COUNT    = int(os.environ.get("IMAGE_COUNT", "5"))      # per camera
-MIN_IMAGES     = int(os.environ.get("MIN_IMAGES", "2"))
 STALE_CAMERA_DAYS = int(os.environ.get("STALE_CAMERA_DAYS", "7"))
 STALE_FRAME_DAYS = float(os.environ.get("STALE_FRAME_DAYS", "1.5"))
-HISTORY_MAX    = int(os.environ.get("HISTORY_MAX", "730"))
+# Frames older than this, measured back from a camera's newest new frame, do
+# not vote: the published number is the river as of the newest photo.
+FRESH_HOURS    = float(os.environ.get("FRESH_HOURS", "3"))
+# One entry per published reading. With a reading per new photo that is
+# several a day, so the cap is in the thousands and only the newest
+# HISTORY_SAMPLES entries keep their per-frame samples.
+HISTORY_MAX    = int(os.environ.get("HISTORY_MAX", "4000"))
+HISTORY_SAMPLES = int(os.environ.get("HISTORY_SAMPLES", "150"))
 
 # Independent cross-check: USGS White Salmon River nr Underwood, WA.
 USGS_SITE      = os.environ.get("USGS_SITE", "14123500")
@@ -217,6 +247,16 @@ def select_window(keys, prev_stamp, n):
     filled it every day, so the primary camera was never read again. A
     camera with nothing new is left out rather than topped up: a dead
     camera should not keep voting with yesterday's frames.
+
+    Within a camera, only frames taken in the FRESH_HOURS before its newest
+    new frame are read. The river can move a foot in an afternoon; a morning
+    frame says little about where it is now.
+
+    A single new photo is read on its own. It used to be topped up to two
+    with the newest photo already read, which made the number the average
+    of the latest photo and an older one: yesterday's, on 2026-11-26, when
+    the one new frame (1.06 ft) would have lost to the previous afternoon's
+    0.98 ft and left the page at 1.0 with yesterday's close-up beside it.
     """
     dated = [(k, parse_timestamp(k)) for k in keys]
     dated = [(k, t) for k, t in dated if t]
@@ -262,19 +302,18 @@ def select_window(keys, prev_stamp, n):
         frames = [(k, t) for k, t in frames if t >= old_before]
         if not frames:
             continue
+        recent_from = frames[0][1] - timedelta(hours=FRESH_HOURS)
         if cutoff is None:
-            window += frames[:n]
+            window += [(k, t) for k, t in frames if t >= recent_from][:n]
             continue
         fresh = [(k, t) for k, t in frames if t > cutoff]
         if not fresh:
             continue
-        if len(fresh) < MIN_IMAGES:
-            # One new photo on its own is a thin sample. Top up to MIN_IMAGES
-            # with this camera's newest already-seen photos, and say so.
-            older = [(k, t) for k, t in frames if t <= cutoff][:MIN_IMAGES - len(fresh)]
-            log.warning("Camera %s: only %d new photo(s) since %s — topping up with %d "
-                        "already-read one(s).", cam, len(fresh), prev_stamp, len(older))
-            fresh += older
+        dropped = len([1 for _, t in fresh if t < recent_from])
+        if dropped:
+            log.info("Camera %s: %d new photo(s) from more than %g h before its newest are not read.",
+                     cam, dropped, FRESH_HOURS)
+        fresh = [(k, t) for k, t in fresh if t >= recent_from]
         window += fresh[:n]
 
     window.sort(key=lambda x: x[1], reverse=True)
@@ -384,6 +423,9 @@ CROP_MAX_SCALE = float(os.environ.get("CROP_MAX_SCALE", "5"))
 
 
 def _client():
+    # Imported here: only an uncalibrated camera is read by the model, and the
+    # scheduled Lambda (calibrated cameras only) does not ship the package.
+    import anthropic
     return anthropic.Anthropic()
 
 
@@ -706,11 +748,12 @@ def level_at(cal, frame_y):
     return (float(frame_y) - cal["a"]) / cal["b"]
 
 
-def register_frame(image_bytes, cal):
+def register_frame(image_bytes, cal, rows=None):
     """
     Vertical offset of this frame's staff from the calibration frame, in
     frame pixels, and the correlation of the match (None when the calibration
-    carries no reference profile).
+    carries no reference profile). rows, if given, matches only the top that
+    many rows of the reference (see register_upper).
 
     The reference is the grey-level profile of the staff column over the dry
     upper staff. The frame's column is sampled at calibration-row spacing
@@ -731,6 +774,8 @@ def register_frame(image_bytes, cal):
     kx, ky = cal["kx"], cal["ky"]
     rx0, rx1 = (round(v * kx) for v in cal["ref_x"])
     ry0, ry1 = cal["ref_rows"]
+    if rows is not None:
+        ref = ref[:max(2, int(rows))]
     n = len(ref)
     slack = REGISTER_SLACK
 
@@ -738,7 +783,7 @@ def register_frame(image_bytes, cal):
         return sum(p[x, y] for x in range(rx0, rx1)) / float(rx1 - rx0)
 
     prof = []
-    for j in range(-slack, (ry1 - ry0) + slack):
+    for j in range(-slack, n + slack):
         y = round((ry0 + j) * ky)
         prof.append(column(y) if 0 <= y < H else None)
 
@@ -755,6 +800,44 @@ def register_frame(image_bytes, cal):
         if c > best[0]:
             best = (c, s)
     return best[1] * ky, best[0]
+
+
+# Fractions of the reference tried, longest first, when the whole of it does
+# not match; the shortest is about a foot of staff under the top of the board.
+PARTIAL_FRACTIONS = (0.85, 0.70, 0.55, 0.42, 0.30)
+PARTIAL_MIN_CORR = float(os.environ.get("PARTIAL_MIN_CORR", "0.85"))
+PARTIAL_MIN_ROWS = int(os.environ.get("PARTIAL_MIN_ROWS", "24"))
+
+
+def register_upper(image_bytes, cal):
+    """
+    Registration for a frame whose reference rows are partly under water.
+
+    The reference is the dry upper staff, from the top of the board down to
+    about 3.7 ft on the Truss camera (2.6 ft on the old one). When the river
+    is above that, the lower part of the reference is water and the full
+    match fails, although the camera has not moved. The top of the board is
+    still there, so the match is retried on the upper part alone, longest
+    first. Returns (dy, corr, rows_used) for the longest part that matches at
+    PARTIAL_MIN_CORR, or None.
+
+    A partial match on its own proves little: glare can wash out the lower
+    staff and leave the top intact. read_one accepts it only if the
+    waterline then found is high enough to account for the part that did not
+    match.
+    """
+    ref = cal.get("ref_profile")
+    if not ref:
+        return None
+    floor = max(PARTIAL_MIN_CORR, cal.get("min_corr", 0.0))
+    for frac in PARTIAL_FRACTIONS:
+        rows = int(round(len(ref) * frac))
+        if rows < PARTIAL_MIN_ROWS:
+            break
+        dy, corr = register_frame(image_bytes, cal, rows=rows)
+        if corr is not None and corr >= floor:
+            return dy, corr, rows
+    return None
 
 
 def shift_calibration(cal, dy):
@@ -1082,11 +1165,19 @@ def read_one(image_bytes, camera=None):
     # ---- pixel path (calibrated cameras) ----
     if cal is not None:
         dy, corr = register_frame(image_bytes, cal)
+        partial_rows = None
         if corr is not None:
             if corr < cal["min_corr"]:
-                raise ValueError(f"frame does not match the calibrated view "
-                                 f"(correlation {corr:.2f} at shift {dy:+.0f} px)")
-            log.info("    registered: shift %+.0f px, correlation %.2f", dy, corr)
+                mismatch = (f"frame does not match the calibrated view "
+                            f"(correlation {corr:.2f} at shift {dy:+.0f} px)")
+                upper = register_upper(image_bytes, cal)
+                if upper is None:
+                    raise ValueError(mismatch)
+                dy, corr, partial_rows = upper
+                log.info("    registered on the top %d reference rows only: shift %+.0f px, "
+                         "correlation %.2f", partial_rows, dy, corr)
+            else:
+                log.info("    registered: shift %+.0f px, correlation %.2f", dy, corr)
         cal = shift_calibration(cal, dy)
 
         floor = cal["lowest_mark"] - 1.0
@@ -1099,8 +1190,22 @@ def read_one(image_bytes, camera=None):
             raise ValueError(f"pixel level {px_level:.2f} outside {floor:.1f}..{ceiling:.1f} "
                              f"— {px_detail}")
 
+        if partial_rows is not None:
+            # Only water over the lower reference rows excuses their not
+            # matching. If the surface found is below them, they were dry
+            # and should have matched: glare, or something in the way.
+            ref_bottom = cal["ref_rows"][1] * cal["ky"] + dy
+            if px_y > ref_bottom + 0.25 * cal["px_per_ft"]:
+                raise ValueError(f"{mismatch}; its top {partial_rows} rows match but the waterline "
+                                 f"found at row {px_y:.0f} ({px_level:.2f} ft) is below the "
+                                 f"reference rows, so high water does not explain it")
+
         if flags.get("band"):
             conf = "low"
+        elif partial_rows is not None:
+            # Read, but on a shorter registration than the calibration was
+            # validated with.
+            conf = "medium" if px_q >= 0.20 else "low"
         elif px_q >= 0.42 and flags.get("reflection") and (corr is None or corr >= 0.88):
             conf = "high"
         elif px_q >= 0.20:
@@ -1120,10 +1225,13 @@ def read_one(image_bytes, camera=None):
             "wet_band": bool(flags.get("band")),
             "registration_shift": round(dy, 1),
             "registration_corr": round(corr, 3) if corr is not None else None,
+            "registration_rows": partial_rows,
             "frame": list(frame),
         }
 
     # ---- model path (uncalibrated cameras) ----
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise ValueError("camera has no calibration, and no ANTHROPIC_API_KEY is set to read it with")
     box = None
     try:
         box = locate_staff(image_bytes)
@@ -1273,6 +1381,7 @@ def read_consensus(image_list):
     can be traced to the step that went wrong.
     """
     samples = []
+    skipped = []
 
     for key, ts in image_list:
         filename = key.split("/")[-1]
@@ -1291,9 +1400,11 @@ def read_consensus(image_list):
                      f", {r['px_per_ft']} px/ft" if r.get("px_per_ft") else "")
         except Exception as e:
             log.warning("  %s -> skipped: %s", filename, e)
+            skipped.append((filename, str(e)))
 
     if not samples:
-        raise RuntimeError("No valid readings obtained from any image")
+        why = f" (newest: {skipped[0][1]})" if skipped else ""
+        raise RuntimeError(f"No valid readings obtained from any image{why}")
 
     by_camera = {}
     for smp in samples:
@@ -1333,8 +1444,26 @@ def read_consensus(image_list):
     levels = [x["level"] for x in basis]
     spread = round(max(levels) - min(levels), 2)
 
-    closest = min(counted, key=lambda x: (abs(x["level"] - median),
-                                          -CONF_WEIGHT.get(x["confidence"], 1)))
+    # The frame the close-up is drawn from: the newest one that shows the
+    # published number (rounds to it), so the picture beside the number is
+    # the latest photo whenever the latest photo agrees. Otherwise the
+    # nearest frame, newest first among equals.
+    newest_first = sorted(counted, key=lambda x: x.get("taken") or "", reverse=True)
+    agreeing = [x for x in newest_first if abs(x["level"] - median) <= 0.05 + 1e-9]
+    closest = agreeing[0] if agreeing else min(
+        newest_first, key=lambda x: (abs(x["level"] - median),
+                                     -CONF_WEIGHT.get(x["confidence"], 1)))
+
+    # A single frame has no spread to judge by. From a calibrated camera it
+    # is still a measurement (0.06 ft RMS against the flow record for
+    # medium-or-better frames), so it carries its own confidence, capped at
+    # medium; with a run per new photo, one frame is the usual case.
+    if len(basis) >= 2:
+        confidence = confidence_from_spread(spread, len(basis))
+    elif counted[0]["method"] == "pixels" and counted[0]["confidence"] in ("high", "medium"):
+        confidence = "medium"
+    else:
+        confidence = "low"
 
     log.info("Counted %d/%d (%s): %s -> weighted median %.1f ft (spread %.2f over %d)",
              len(counted), len(samples),
@@ -1350,7 +1479,7 @@ def read_consensus(image_list):
         "low": round_tenth(min(levels)),
         "high": round_tenth(max(levels)),
         "spread": spread,
-        "confidence": confidence_from_spread(spread, len(basis)),
+        "confidence": confidence,
         "notes": closest["notes"],
         # The frame that best represents the published number; the close-up
         # is drawn from it.
@@ -1371,8 +1500,12 @@ def reader_summary(result):
     if taken:
         try:
             t0, t1 = datetime.fromisoformat(taken[0]), datetime.fromisoformat(taken[-1])
-            if t0.date() == t1.date():
-                span = t0.strftime(" taken %b %-d")
+            clock = "%-I:%M %p"
+            if t0 == t1:
+                span = f" taken {t1.strftime('%b %-d')} at {t1.strftime(clock)}"
+            elif t0.date() == t1.date():
+                span = (f" taken {t1.strftime('%b %-d')}, "
+                        f"{t0.strftime(clock)} to {t1.strftime(clock)}")
             else:
                 span = f" taken {t0.strftime('%b %-d')} to {t1.strftime('%b %-d')}"
         except ValueError:
@@ -1436,6 +1569,10 @@ def append_history(entry):
 
     history.append(entry)
     history = history[-HISTORY_MAX:]
+    # Per-frame samples are for diagnosing a recent bad reading; older
+    # entries keep the level, range, confidence and flow.
+    for old in history[:-HISTORY_SAMPLES]:
+        old.pop("samples", None)
 
     s3.put_object(
         Bucket=OUTPUT_BUCKET,
@@ -1714,11 +1851,51 @@ def write_gauge_json(payload):
     log.info("Wrote s3://%s/%s", OUTPUT_BUCKET, OUTPUT_KEY)
 
 
+def flag_unread(previous, window, reason):
+    """
+    There are new photos and none of them could be read. The published
+    reading stays as it is (its number, its read time, its cutoff, so the
+    same photos are tried again next run), with an "unread" note naming the
+    newest photo, and the page says a newer photo could not be read. Without
+    it the page shows the last number as if nothing had happened since:
+    above about 6 ft the staff is under water and nothing can be read, which
+    is exactly when people are looking. Returns True if the note was written.
+    """
+    newest_key, newest_ts = window[0]
+    stamp = newest_ts.strftime(STAMP_FMT)
+    if previous.get("level") is None:
+        return False
+    if (previous.get("unread") or {}).get("stamp") == stamp:
+        return False                       # already said so for this photo
+    note = {
+        "stamp": stamp,
+        "photo_timestamp": newest_ts.strftime("%b %d, %Y at %-I:%M %p"),
+        "photo_time": newest_ts.strftime("%-I:%M %p"),
+        "image_url": image_url_for_key(newest_key),
+        "photos": len(window),
+        "reason": str(reason),
+        "flagged_at_iso": datetime.now(PACIFIC).isoformat(),
+    }
+    if DRY_RUN:
+        log.info("DRY_RUN — would have marked %s unread: %s", newest_key.split("/")[-1], note["reason"])
+        return False
+    marked = dict(previous)
+    marked["unread"] = note
+    write_gauge_json(marked)
+    return True
+
+
 # -- Entry point --------------------------------------------------------------
 
 def main():
+    """
+    One run. Returns "published" when a new reading was written, "unread"
+    when new photos were found but none could be read (and the page was told
+    so), and None when nothing changed.
+    """
     if not os.environ.get("ANTHROPIC_API_KEY"):
-        raise RuntimeError("ANTHROPIC_API_KEY is required")
+        log.info("No ANTHROPIC_API_KEY — calibrated cameras only; a camera without a "
+                 "calibration will be skipped.")
 
     if DRY_RUN:
         log.info("DRY_RUN is set — nothing will be written to S3.")
@@ -1735,12 +1912,12 @@ def main():
 
     window = select_window(keys, prev_stamp, IMAGE_COUNT)
     if not window:
-        log.warning(
-            "No photos newer than %s. Camera may be down. Leaving %s unchanged so the "
-            "page shows a stale read time rather than a fresh-looking repeat.",
+        log.info(
+            "No photos newer than %s. Leaving %s unchanged so the page shows a stale "
+            "read time rather than a fresh-looking repeat.",
             prev_stamp, OUTPUT_KEY,
         )
-        return
+        return None
 
     log.info("Analyzing %d image(s), newest first:", len(window))
     for k, ts in window:
@@ -1749,9 +1926,9 @@ def main():
     try:
         result = read_consensus(window)
     except RuntimeError as e:
-        log.warning("%s. Leaving %s unchanged so the page shows a stale read time "
-                    "rather than a number from an uncalibrated camera.", e, OUTPUT_KEY)
-        return
+        log.warning("%s. Leaving the reading in %s unchanged rather than publishing a "
+                    "number nothing supports.", e, OUTPUT_KEY)
+        return "unread" if flag_unread(previous, window, e) else None
 
     prev_level = previous.get("level")
     if prev_level is not None:
@@ -1762,14 +1939,26 @@ def main():
     newest_stamp = photo_ts.strftime(STAMP_FMT)
     now_pacific = datetime.now(PACIFIC)
 
+    # The page's trend arrow is this reading against "previous_level". With a
+    # run per new photo, the previous run is usually an hour ago and would
+    # show "stable" all through a slow rise, so the comparison is held at
+    # the last reading from an earlier day (camera time, which is Pacific):
+    # the first reading of a day takes the previous run's, later ones that
+    # day carry it forward.
+    prior_stamp = str(previous.get("newest_image_stamp") or "")
+    if prior_stamp[:8] != newest_stamp[:8] or previous.get("previous_level") is None:
+        trend_level, trend_iso = prev_level, previous.get("read_at_iso")
+    else:
+        trend_level, trend_iso = previous.get("previous_level"), previous.get("previous_read_at_iso")
+
     payload = {
         "level": result["level"],
         "low": result["low"],
         "high": result["high"],
         "spread": result["spread"],
         "confidence": result["confidence"],
-        "previous_level": prev_level,
-        "previous_read_at_iso": previous.get("read_at_iso"),
+        "previous_level": trend_level,
+        "previous_read_at_iso": trend_iso,
         "readings": result["readings"],
         "samples": result["samples"],
         "cameras": result["cameras"],
@@ -1822,7 +2011,7 @@ def main():
     if DRY_RUN:
         log.info("DRY_RUN — would have written husumGauge.json and appended history.")
         print(json.dumps(payload, indent=2))
-        return
+        return None
 
     write_gauge_json(payload)
     append_history({
@@ -1841,6 +2030,21 @@ def main():
     })
     update_preview_image(latest_key)
     print(json.dumps(payload, indent=2))
+    return "published"
+
+
+def handler(event=None, context=None):
+    """
+    AWS Lambda entry point (scripts/deploy_gauge_reader.sh puts it on a
+    schedule). A run with no new photo lists the bucket and stops; a run
+    that published, or first found photos it could not read, also rebuilds
+    the date browser's index so the new photos are in it.
+    """
+    outcome = main()
+    if outcome:
+        from src import build_index
+        build_index.main()
+    return {"outcome": outcome or "unchanged"}
 
 
 if __name__ == "__main__":
