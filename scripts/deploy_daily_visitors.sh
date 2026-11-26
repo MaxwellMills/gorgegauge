@@ -7,7 +7,8 @@
 #
 # After the first deploy, two one-time steps that need a human:
 #   1. Click the SES verification link emailed to EMAIL_TO.
-#   2. Create a Cloudflare API token (Zone:Read + Analytics:Read on gorgegauge.com)
+#   2. Create a Cloudflare API token (Zone:Read + Analytics:Read on gorgegauge.com,
+#      plus Account Analytics:Read on the account, for Web Analytics visits)
 #      and store it:  aws ssm put-parameter --region us-east-2 \
 #        --name /gorgegauge/cloudflare-api-token --type SecureString --value '<token>'
 set -euo pipefail
@@ -20,6 +21,8 @@ SCHEDULE_NAME="gorgegauge-daily-visitors-7am"
 SCHEDULE_CRON="cron(0 7 * * ? *)"
 SCHEDULE_TZ="America/Denver"
 ZONE_NAME="gorgegauge.com"
+ACCOUNT_TAG="f4b0792a59384110f31c9c7b02b545cd"   # Cloudflare account that owns the zone
+SITE_TAG="941393d1f3a44fcbb07e358b862d6de9"      # Web Analytics site tag (dimensions.siteTag), not the beacon token
 TOKEN_PARAM="/gorgegauge/cloudflare-api-token"
 EMAIL_TO="${EMAIL_TO:?set EMAIL_TO to the address that should get the daily email}"
 EMAIL_FROM="${EMAIL_FROM:-$EMAIL_TO}"   # SES sandbox: sender and recipient must both be verified
@@ -61,21 +64,21 @@ echo "→ Lambda function..."
 BUILD=$(mktemp -d)
 cp lambda/daily_visitors.mjs "$BUILD/index.mjs"
 (cd "$BUILD" && zip -q function.zip index.mjs)
-ENV="Variables={EMAIL_TO=${EMAIL_TO},EMAIL_FROM=${EMAIL_FROM},ZONE_NAME=${ZONE_NAME},TOKEN_PARAM=${TOKEN_PARAM}}"
+ENV="Variables={EMAIL_TO=${EMAIL_TO},EMAIL_FROM=${EMAIL_FROM},ZONE_NAME=${ZONE_NAME},ACCOUNT_TAG=${ACCOUNT_TAG},SITE_TAG=${SITE_TAG},TOKEN_PARAM=${TOKEN_PARAM}}"
 
 if aws lambda get-function --function-name "$FUNCTION_NAME" --region "$REGION" >/dev/null 2>&1; then
   aws lambda update-function-code --function-name "$FUNCTION_NAME" \
     --zip-file "fileb://$BUILD/function.zip" --region "$REGION" >/dev/null
   aws lambda wait function-updated --function-name "$FUNCTION_NAME" --region "$REGION"
   aws lambda update-function-configuration --function-name "$FUNCTION_NAME" \
-    --environment "$ENV" --timeout 60 --region "$REGION" >/dev/null
+    --environment "$ENV" --timeout 300 --region "$REGION" >/dev/null
   aws lambda wait function-updated --function-name "$FUNCTION_NAME" --region "$REGION"
 else
   echo "   waiting 10s for the role to propagate..."; sleep 10
   aws lambda create-function --function-name "$FUNCTION_NAME" \
     --runtime nodejs24.x --architectures x86_64 --role "$ROLE_ARN" \
     --handler index.handler --zip-file "fileb://$BUILD/function.zip" \
-    --timeout 60 --memory-size 128 --environment "$ENV" --region "$REGION" >/dev/null
+    --timeout 300 --memory-size 128 --environment "$ENV" --region "$REGION" >/dev/null
   aws lambda wait function-active --function-name "$FUNCTION_NAME" --region "$REGION"
 fi
 rm -rf "$BUILD"
