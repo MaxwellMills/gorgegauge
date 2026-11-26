@@ -114,9 +114,13 @@ import requests
 import pytz
 
 logging.basicConfig(level=logging.INFO)
+# Lambda installs its own root handler before this module loads, which makes
+# basicConfig a no-op and leaves the level at WARNING; the per-frame lines
+# (which frames, registration, why one was skipped) are INFO.
+logging.getLogger().setLevel(logging.INFO)
 log = logging.getLogger(__name__)
 
-PACIFIC = pytz.timezone("America/Los_Angeles")
+PACIFIC =pytz.timezone("America/Los_Angeles")
 
 SOURCE_BUCKET  = os.environ.get("SOURCE_BUCKET",  "gorgewhitewater")
 SOURCE_PREFIX  = os.environ.get("SOURCE_PREFIX",  "tactacam/Husum/")
