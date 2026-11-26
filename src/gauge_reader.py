@@ -676,6 +676,10 @@ DEFAULT_CALIBRATION = {
         "staff_top_y": 223,
         "scan_bottom_y": 420,
         "marks": {"6": 246.6, "5": 272.2, "4": 297.8, "3": 323.4, "2": 349.0, "1": 374.6},
+        # Below the 2 ft numeral the board darkens to brown when it is wet
+        # (rain, or a river that has just dropped); the edge of that band is
+        # at 1.92 ft in every wet frame. See WET BAND IMPOSTOR below.
+        "band_top": 1.92,
         "ref_x": [545, 552],
         "ref_rows": [219, 305],
         "ref_profile": [
@@ -739,6 +743,7 @@ def calibration_for(camera, frame_size):
         "scan_bottom_y": round(cal["scan_bottom_y"] * ky) if cal.get("scan_bottom_y") is not None else None,
         "lowest_mark": min(v for v, _ in pts),
         "highest_mark": max(v for v, _ in pts),
+        "band_top": cal.get("band_top"),
         "ref_profile": cal.get("ref_profile"),
         "ref_x": cal.get("ref_x"),
         "ref_rows": cal.get("ref_rows"),
@@ -901,6 +906,24 @@ STAFF_ABOVE = float(os.environ.get("STAFF_ABOVE", "0.60"))    # staff within 20 
 WATER_BELOW = float(os.environ.get("WATER_BELOW", "0.25"))    # rows just below are water-dark
 WHITE_BELOW = float(os.environ.get("WHITE_BELOW", "0.80"))    # no full-white run below
 REFLECT_RISE = float(os.environ.get("REFLECT_RISE", "0.10"))  # brightening under the surface
+
+# WET BAND IMPOSTOR (added 2026-11-26). When the board is wet, the stretch
+# from 1.92 ft down to the water is dark brown and the "1" numeral in it
+# stays bright. To the reflection test that numeral looks like the staff's
+# reflection brightening under a surface, so the top of the band can come
+# out "confirmed" as well as the real surface below it: at 10:59 on
+# 2026-11-26, after a night of rain, the band top (1.92 ft, rise 0.10) beat
+# the surface (1.10 ft, rise 0.22) and 1.9 ft went on the page with the river
+# near 1.1. The highest confirmed candidate therefore gives way to the next
+# confirmed one below it when that one is out of the refinement's reach
+# (more than SURFACE_REACH_FT lower) but within 1.5 ft, and either its
+# reflection is clearly the stronger of the two, or the upper one sits on the
+# board's known band edge and its reflection is no stronger. Of 203 readable
+# frames from September to November 2026, sixteen have two confirmed
+# candidates and this changes only that one.
+SURFACE_REACH_FT = 0.4
+IMPOSTOR_RISE_RATIO = float(os.environ.get("IMPOSTOR_RISE_RATIO", "1.5"))
+BAND_TOP_TOL_FT = float(os.environ.get("BAND_TOP_TOL_FT", "0.12"))
 
 
 def _whiteness(c):
@@ -1066,11 +1089,23 @@ def detect_waterline(image_bytes, cal, debug=None):
     confirmed = [c for c in judged if c["water_below"] and not c["white_below"]
                  and c["staff_far_above"] and c["rise"] is not None and c["rise"] >= REFLECT_RISE]
     band = False
+    under_band = False
     if confirmed:
         # The highest candidate the reflection confirms. The top of a wet
         # band passes the plain tests but has stained staff under it, not a
         # reflection; the surface has both.
         best = min(confirmed, key=lambda c: c["i"])
+        lower = sorted((c for c in confirmed if c["i"] > best["i"]), key=lambda c: c["i"])
+        if lower:
+            nxt = lower[0]
+            gap_ft = (nxt["i"] - best["i"]) / cal["px_per_ft"]
+            if SURFACE_REACH_FT < gap_ft <= 1.5:
+                on_band_edge = (cal.get("band_top") is not None and
+                                abs(level_at(cal, y0 + best["i"] + 1) - cal["band_top"]) <= BAND_TOP_TOL_FT)
+                if (nxt["rise"] >= IMPOSTOR_RISE_RATIO * best["rise"]
+                        or (on_band_edge and nxt["rise"] >= best["rise"])):
+                    under_band = True
+                    best = nxt
     elif passing:
         # No reflection anywhere (dark overcast water): the highest passing
         # candidate. The reflection's lower edge is always lower, so it
@@ -1133,6 +1168,8 @@ def detect_waterline(image_bytes, cal, debug=None):
 
     quality = best["strength"]
     tags = []
+    if under_band:
+        tags.append("surface under a wet band on the staff")
     if reflection:
         tags.append("reflection below")
     else:
@@ -1143,7 +1180,7 @@ def detect_waterline(image_bytes, cal, debug=None):
         tags.append("rows below are wet staff, not water — reading is an upper bound")
     detail = (f"whiteness staff {staff_ref:.0f} / water {water_ref:.0f}, step {best['strength']:.2f} "
               f"of range at row {frame_y:.0f}; {'; '.join(tags)}")
-    return frame_y, detail, quality, {"reflection": reflection, "band": band}
+    return frame_y, detail, quality, {"reflection": reflection, "band": band, "under_band": under_band}
 
 
 def read_one(image_bytes, camera=None):
@@ -1227,6 +1264,7 @@ def read_one(image_bytes, camera=None):
             "pixel_quality": round(px_q, 2),
             "reflection": bool(flags.get("reflection")),
             "wet_band": bool(flags.get("band")),
+            "under_wet_band": bool(flags.get("under_band")),
             "registration_shift": round(dy, 1),
             "registration_corr": round(corr, 3) if corr is not None else None,
             "registration_rows": partial_rows,

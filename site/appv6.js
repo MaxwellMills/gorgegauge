@@ -187,6 +187,12 @@ async function loadGauge() {
         // older than the newest photo in the gallery; say so.
         text += " · a newer photo (" + d.unread.photo_time + ") could not be read — check the photos below";
         readAt.style.color = "#f97316";
+      } else if (d.confidence === "low" && d.notes && /wet band/i.test(d.notes)) {
+        // The reader's own cross-check (staff moved, river flow did not)
+        // doubts this number. The notes line says so on wide screens only;
+        // phones hide it, so it goes here too.
+        text += " · may be reading a wet band on the staff, not the water — check the photos";
+        readAt.style.color = "#f97316";
       } else if (ageH != null && isFinite(ageH) && ageH > 36) {
         text += " · no new photos since";
         readAt.style.color = "#f97316";
