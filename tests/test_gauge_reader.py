@@ -15,6 +15,10 @@ Three kinds:
   * High water. There is no footage of the staff in flood, so the water is
     raised synthetically in a real frame and the reader must follow it.
 
+  * The wet staff. Wet, the board is dark from 1.92 ft down and so is the
+    water; the frames here are real wet-staff frames with the water raised
+    through that stretch, where the reader used to answer 1.9 for anything.
+
   * The plausibility gate and a whole run against a fake bucket: what gets
     published, what is held, and what the page is told.
 """
@@ -61,25 +65,47 @@ def frame(name):
         return f.read()
 
 
-def flooded(name, level, surface_row):
-    """
-    The frame with flat, muddy, unreflecting water from `level` ft down:
-    what a storm puts in front of the staff. surface_row is where the water
-    is in the real frame (only used to register the calibration).
-    """
+def registered(name):
     img = Image.open(io.BytesIO(frame(name))).convert("RGB")
     cal = g.calibration_for(TRUSS, img.size)
     dy, _ = g.register_frame(frame(name), cal)
-    cal = g.shift_calibration(cal, dy)
+    return img, g.shift_calibration(cal, dy)
+
+
+def flooded(name, level, surface_row=None):
+    """
+    The frame with flat, muddy, unreflecting water from `level` ft down,
+    right across it: what a storm puts in front of the staff.
+    """
+    img, cal = registered(name)
     top = int(round(cal["a"] + cal["b"] * level))
     rnd = random.Random(1)
     px = img.load()
     for y in range(top, img.size[1] - 20):
-        for x in range(480, 620):
+        for x in range(img.size[0]):
             n = rnd.randint(-14, 14)
             px[x, y] = (150 + n, 135 + n, 112 + n)
     out = io.BytesIO()
     img.save(out, format="JPEG", quality=85)
+    return out.getvalue()
+
+
+def raised(name, level):
+    """
+    The frame with its own water (dark strip under the surface, reflections
+    and all) moved up to `level` ft: the river higher on the same day, in
+    the same light, with the staff in the same state. Lossless, so the
+    frame is not put through JPEG a second time.
+    """
+    img, cal = registered(name)
+    surface = int(g.read_one(frame(name), TRUSS)["pixel_waterline_y"])
+    top = int(round(cal["a"] + cal["b"] * level))
+    W, H = img.size
+    water = img.crop((0, surface, W, H - 20))
+    out_img = img.copy()
+    out_img.paste(water.crop((0, 0, W, min(water.height, H - 20 - top))), (0, top))
+    out = io.BytesIO()
+    out_img.save(out, format="PNG")
     return out.getvalue()
 
 
@@ -129,6 +155,69 @@ class HighWater(unittest.TestCase):
     def test_staff_under_water_is_unreadable_not_misread(self):
         with self.assertRaises(ValueError):
             g.read_one(flooded(DRY, 6.6, 376), TRUSS)
+
+
+class WetStaff(unittest.TestCase):
+
+    def test_water_part_way_up_the_wet_band_is_found(self):
+        # Before 2026-11-26 every one of these read 1.92 ft: the board from
+        # the band edge down to the water is as dark as the water.
+        for level in (1.4, 1.5, 1.6, 1.7, 1.8):
+            with self.subTest(level=level):
+                r = g.read_one(raised(WET, level), TRUSS)
+                self.assertAlmostEqual(r["level"], level, delta=0.12)
+
+    def test_a_surface_really_at_the_band_edge_is_left_alone(self):
+        for name in (WET, DRY):
+            for level in (1.9, 2.0, 2.2):
+                with self.subTest(frame=name[16:30], level=level):
+                    r = g.read_one(raised(name, level), TRUSS)
+                    self.assertAlmostEqual(r["level"], level, delta=0.1)
+
+    def test_muddy_water_in_the_band_is_never_read_below_the_water(self):
+        # Flat brown water gives the board nothing to stand out against. The
+        # reading may stay at the band edge; it must not drop under the river.
+        for level in (1.5, 1.7):
+            with self.subTest(level=level):
+                r = g.read_one(flooded(WET, level), TRUSS)
+                self.assertGreaterEqual(r["level"], level - 0.12)
+                self.assertLessEqual(r["level"], 1.96)
+
+
+class Wall(unittest.TestCase):
+    """The rock wall beside the staff: a bound on where the water can be."""
+
+    def bound(self, image_bytes):
+        cal = g.calibration_for(TRUSS, g.image_size(image_bytes))
+        dy, corr = g.register_frame(image_bytes, cal)
+        if corr < cal["min_corr"]:                 # high water: register on the dry upper staff, as read_one does
+            dy = g.register_upper(image_bytes, cal)[0]
+        cal = g.shift_calibration(cal, dy)
+        wall = g.wall_dry_extent(image_bytes, cal)
+        return None if wall is None else g.level_at(cal, wall["dry_to_y"])
+
+    def test_never_puts_the_wall_under_water_on_real_frames(self):
+        for name in (DRY, WET, FOG):
+            with self.subTest(frame=name[16:30]):
+                level = g.read_one(frame(name), TRUSS)["level"]
+                dry_to = self.bound(frame(name))
+                self.assertIsNotNone(dry_to)
+                self.assertGreaterEqual(dry_to, level - 0.05)
+
+    def test_follows_a_flood_and_stays_on_the_dry_side(self):
+        for level in (1.5, 2.5, 4.0, 5.0):
+            for image in (flooded(DRY, level), raised(DRY, level)):
+                with self.subTest(level=level):
+                    dry_to = self.bound(image)
+                    self.assertGreaterEqual(dry_to, level - 0.10, "wall called dry under the water")
+                    self.assertLessEqual(dry_to, level + 0.6)
+
+    def test_a_reading_in_dry_rock_is_not_accepted(self):
+        # Fog, wet staff, water raised to 1.4: the staff column says 1.92
+        # (the band edge) and the wall is dry well below that.
+        r = g.read_one(raised(FOG, 1.4), TRUSS)
+        self.assertLess(r["level"], 1.65)
+        self.assertIsNotNone(r["wall_used"])
 
 
 def baseline(level, cfs, stamp, version=None):

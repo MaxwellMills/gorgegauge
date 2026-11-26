@@ -104,6 +104,18 @@ Revised 2026-11-26, ahead of the first storm with the Truss as the only camera:
     0.8 ft above the reading from 96 minutes earlier, with the flow gauge
     downstream up 1%. It had been published "at low confidence", which on a
     phone looked like any other number.
+
+  * The wet staff. Wet, the board is dark brown from 1.92 ft down and the
+    water under it is dark too; with the surface between about 1.4 and
+    1.9 ft the reader said 1.9 whatever the river was doing. Three things
+    now work on that, each described where it lives: the band edge gives
+    way to a confirmed surface below it (WET BAND IMPOSTOR), the surface is
+    looked for in plain brightness where whiteness shows nothing (WET BAND,
+    NUMERAL UNDER WATER), and a reading that puts water where the rock wall
+    beside the staff is visibly dry is rejected (THE WALL BESIDE THE STAFF).
+    What is left: fog thick enough to flatten the board against the water,
+    and flat muddy water in the band, where the reading stays at the band
+    edge as an upper bound.
 """
 
 import os
@@ -686,6 +698,12 @@ DEFAULT_CALIBRATION = {
         # (rain, or a river that has just dropped); the edge of that band is
         # at 1.92 ft in every wet frame. See WET BAND IMPOSTOR below.
         "band_top": 1.92,
+        # The rock wall either side of the staff, from under the overhang
+        # down to just above the water on a 1.0 ft day: the per-pixel median
+        # of seven dry frames from 2026-11-22/23, in calibration rows. See
+        # THE WALL BESIDE THE STAFF below. skip_x is the staff and its shadow.
+        "wall": {"ref": "wall_ref/016578004123334.png", "x": [400, 700],
+                 "skip_x": [536, 562], "rows": [232, 375]},
         "ref_x": [545, 552],
         "ref_rows": [219, 305],
         "ref_profile": [
@@ -750,6 +768,7 @@ def calibration_for(camera, frame_size):
         "lowest_mark": min(v for v, _ in pts),
         "highest_mark": max(v for v, _ in pts),
         "band_top": cal.get("band_top"),
+        "wall": cal.get("wall"),
         "ref_profile": cal.get("ref_profile"),
         "ref_x": cal.get("ref_x"),
         "ref_rows": cal.get("ref_rows"),
@@ -866,6 +885,177 @@ def shift_calibration(cal, dy):
     return out
 
 
+# -- The wall beside the staff ------------------------------------------------
+#
+# When the board is wet it is dark brown from 1.92 ft down, and so is the
+# water. With the surface anywhere between about 1.4 and 1.9 ft the "1"
+# numeral is under water, nothing in the staff's column marks where board
+# ends and river begins, and the reader used to say 1.9. A person looking at
+# the photo does not have that trouble: they see where the rock wall stops.
+#
+# So the wall either side of the staff is compared with a reference of the
+# same wall on dry, low-water days. Rows that are still rock match it; rows
+# that are now water do not. What "match" means took three tries, and the
+# first two are worth knowing about (measured on the 50 readable Truss
+# frames of November 2026, each also flooded synthetically with its own
+# water and with flat muddy water at eight levels from 1.3 to 5 ft):
+#
+#   * The pattern along a row. The basalt is jointed vertically and its
+#     reflection keeps the joints in the same columns, so water passes for
+#     rock: the worst water window scored up to 0.93 of the rock above it.
+#
+#   * Windows of eight rows with each column's mean removed, which cancels
+#     the joints (a reflection is a mirror image, so what is left is upside
+#     down in the water). That separates rock from water, but a window
+#     only a quarter rock still matches when the water under it is
+#     featureless, so the edge came out up to 0.28 ft too low.
+#
+#   * What is used: for each row, the change from the row WALL_STEP above
+#     it, correlated along the row with the same change in the reference.
+#     Differencing down a column cancels the joints, a mirror image
+#     reverses the sign, and it is one row's evidence rather than a
+#     window's. Water rows scored at most 0.29 (median 0.11) against a
+#     median of 0.45 for rock, and the last matching row fell within
+#     0.13 ft of the true surface in all 800 floods bar one stray.
+#
+# What comes out is a bound, not a waterline: the deepest row at which the
+# wall is still certainly rock. The surface is at or below it. On the real
+# frames it sits a median 0.2 ft above the water (the foot of the wall is
+# wet, dark and textureless) and never below it. It can stop well short (a
+# kayak in front of the wall, low sun, an infrared night frame), which
+# costs nothing; it must not run deep, which would push a correct reading
+# down. read_one uses it one way only: a staff reading that puts water
+# where the wall is visibly dry is wrong.
+
+WALL_STEP = int(os.environ.get("WALL_STEP", "3"))                 # calibration rows between the rows differenced
+WALL_MATCH = float(os.environ.get("WALL_MATCH", "0.30"))          # a row this good is rock
+WALL_GAP = int(os.environ.get("WALL_GAP", "15"))                  # rows without a match that end the wall
+WALL_TOL_FT = float(os.environ.get("WALL_TOL_FT", "0.10"))        # staff above the dry wall by more than this is wrong
+WALL_FOOT_FT = float(os.environ.get("WALL_FOOT_FT", "0.30"))      # usual depth of the surface below the last dry row
+WALL_REACH_FT = float(os.environ.get("WALL_REACH_FT", "0.75"))    # how far below it a surface on the staff is believed
+_WALL_CACHE = {}
+
+
+def _wall_reference(cal):
+    """(columns, rows of grey levels) for this camera's wall patch, or None."""
+    spec = cal.get("wall")
+    if not spec:
+        return None
+    key = spec["ref"]
+    if key not in _WALL_CACHE:
+        try:
+            from PIL import Image
+            img = Image.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), key)).convert("L")
+            x0, x1 = spec["x"]
+            r0, r1 = spec["rows"]
+            if img.size != (x1 - x0, r1 - r0):
+                raise ValueError(f"{key} is {img.size}, calibration says {(x1 - x0, r1 - r0)}")
+            skip = spec.get("skip_x") or [0, 0]
+            cols = [x for x in range(x0, x1) if not (skip[0] <= x < skip[1])]
+            px = img.load()
+            _WALL_CACHE[key] = (cols, [[px[x - x0, j] for x in cols] for j in range(r1 - r0)])
+        except Exception as e:
+            log.warning("Wall reference %s unavailable (%s) — reading without it.", key, e)
+            _WALL_CACHE[key] = None
+    return _WALL_CACHE[key]
+
+
+def _row_match(frame_rows, ref_rows, k):
+    """
+    For each row i >= k: correlation along the row of (row i minus row i-k)
+    in the frame with the same difference in the reference, then a
+    three-row mean. Rows before k are 0.
+    """
+    def corr(a, b):
+        n = len(a)
+        ma, mb = sum(a) / n, sum(b) / n
+        sa = sb = sab = 0.0
+        for x, y in zip(a, b):
+            x -= ma
+            y -= mb
+            sa += x * x
+            sb += y * y
+            sab += x * y
+        return sab / (sa * sb) ** 0.5 if sa > 1e-6 and sb > 1e-6 else 0.0
+
+    raw = [0.0] * k
+    for i in range(k, len(frame_rows)):
+        raw.append(corr([a - b for a, b in zip(frame_rows[i], frame_rows[i - k])],
+                        [a - b for a, b in zip(ref_rows[i], ref_rows[i - k])]))
+    return [sum(raw[max(k, i - 1):i + 2]) / len(raw[max(k, i - 1):i + 2]) if i >= k else 0.0
+            for i in range(len(raw))]
+
+
+def _wall_last_dry(prof):
+    """
+    Index of the last row of the wall that matches, or None. A row counts
+    with at least two more of the five rows ending at it; the wall is the
+    run of such rows from the top, and ends at the first stretch of
+    WALL_GAP rows with none, so a few rows deep in the water that happen to
+    match (the reflection of the painted stripe did, once) are not the wall.
+    """
+    ok = [v >= WALL_MATCH for v in prof]
+    solid = [i for i in range(4, len(prof)) if ok[i] and sum(ok[i - 4:i + 1]) >= 3]
+    if len(solid) < 6:
+        return None
+    last = solid[0]
+    for i in solid[1:]:
+        if i - last > WALL_GAP:
+            break
+        last = i
+    return last
+
+
+def wall_dry_extent(image_bytes, cal):
+    """
+    How far down the wall beside the staff is certainly rock. cal must be
+    registered to the frame. Returns None when there is no reference for
+    this camera or the wall does not match it, otherwise a dict:
+
+      dry_to_y   frame row of the last row that is certainly rock; the
+                 surface is at or below it
+      to_limit   True when that is the bottom of the reference (the level
+                 the reference frames were taken at), so the surface may be
+                 anywhere below it
+      rows       how many rows matched
+    """
+    from io import BytesIO
+    from PIL import Image
+
+    ref = _wall_reference(cal)
+    if ref is None:
+        return None
+    cols, ref_rows = ref
+    r0, r1 = cal["wall"]["rows"]
+    img = Image.open(BytesIO(image_bytes)).convert("L")
+    W, H = img.size
+    px = img.load()
+    kx, ky, dy = cal["kx"], cal["ky"], cal.get("shift", 0.0)
+
+    ys = [int(round(r * ky + dy)) for r in range(r0, r1)]
+    if ys[0] < 0 or ys[-1] >= H:
+        return None
+    best = None
+    for dx in (0, -1, 1, -2, 2):                 # the camera's sideways play, in calibration columns
+        xs = [min(W - 1, max(0, int(round((x + dx) * kx)))) for x in cols]
+        prof = _row_match([[px[x, y] for x in xs] for y in ys], ref_rows, WALL_STEP)
+        good = sum(1 for v in prof if v >= WALL_MATCH)
+        if best is None or good > best[0]:
+            best = (good, prof)
+    good, prof = best
+    last = _wall_last_dry(prof)
+    if last is None:
+        return None
+    # The difference at row i needs rows i and i-WALL_STEP both rock, and the
+    # three-row mean reaches one row past that: step back two rows to be sure.
+    dry_to = r0 + last - 2
+    return {
+        "dry_to_y": dry_to * ky + dy,
+        "to_limit": dry_to >= r1 - 8,
+        "rows": good,
+    }
+
+
 # -- Waterline from the pixels -----------------------------------------------
 #
 # Whiteness per row = brightness minus saturation. The dry staff scores high,
@@ -962,10 +1152,54 @@ def _step_candidates(sm, up, down, floor, nb=3):
     return out
 
 
-def detect_waterline(image_bytes, cal, debug=None):
+# WET BAND, NUMERAL UNDER WATER (added 2026-11-26). With the board wet and the
+# surface between about 1.55 and 1.9 ft, the "1" is submerged and the stretch
+# of board between the band edge and the water is plain dark brown. Whiteness
+# (brightness minus saturation) cannot tell it from water: the board is a
+# little brighter but its colour cancels that. Plain brightness can. In every
+# wet frame of November 2026 the board in the band reads 135 to 180 and the
+# first rows of water under it 112 to 128, a dark strip a few rows deep
+# before the staff's reflection brightens again.
+#
+# So from a candidate on the band edge, look down for the lowest place where
+# brightness drops into the darkest stretch of the column AND every row from
+# the band edge to there is brighter than that stretch: board all the way.
+# The second condition is what tells a band from a surface that really is at
+# the band edge, where the dark strip starts immediately and nothing below
+# it qualifies. In flat muddy water there is no drop and nothing changes.
+BOARD_END_REACH_FT = float(os.environ.get("BOARD_END_REACH_FT", "0.6"))
+BOARD_END_DROP = float(os.environ.get("BOARD_END_DROP", "12"))
+
+
+def _board_end_below(value, i, px_per_ft):
+    """
+    (row index, drop) of the end of the wet board below index i in the
+    brightness profile, or None. See the notes above.
+    """
+    n = len(value)
+
+    def m3(a):
+        return sum(value[a:a + 3]) / 3.0
+
+    reach = max(6, int(round(BOARD_END_REACH_FT * px_per_ft)))
+    far = min(n - 3, i + int(round(1.2 * px_per_ft)))
+    if far <= i + 4:
+        return None
+    floor = min(m3(a) for a in range(i + 1, far))
+    for j in range(min(n - 4, i + reach), i + 3, -1):          # lowest first
+        above, below = m3(j - 3), m3(j)
+        if (above - below >= BOARD_END_DROP and below <= floor + 8
+                and min(value[i + 1:j]) >= below + 6):
+            return j, above - below
+    return None
+
+
+def detect_waterline(image_bytes, cal, debug=None, min_y=None):
     """
     Find the waterline from the pixels in the staff's column. See the notes
-    above. cal must already be registered to the frame.
+    above. cal must already be registered to the frame. min_y, if given, is
+    a frame row above which the surface cannot be (the wall beside the staff
+    is dry there): candidates above it are not considered.
 
     Returns (frame_y, detail, quality, flags) or (None, reason, 0.0, {}).
     quality is the chosen step as a fraction of the profile's range, scaled
@@ -995,10 +1229,12 @@ def detect_waterline(image_bytes, cal, debug=None):
 
     rows = []
     core = []
+    value = []          # brightness regardless of colour: see _board_end_below
     for y in range(y0, y1):
         ws = sorted((_whiteness(p[x, y]) for x in range(x0, x1)), reverse=True)
         rows.append(sum(ws) / len(ws))
         core.append(sum(ws[:3]) / len(ws[:3]))
+        value.append(sum(max(p[x, y]) for x in range(x0, x1)) / float(x1 - x0))
 
     # The staff must stand out from the rock either side of it. If it does
     # not, the camera has moved or something is in the way, and any step we
@@ -1055,6 +1291,8 @@ def detect_waterline(image_bytes, cal, debug=None):
     look_far = max(look_up, round(1.5 * cal["px_per_ft"]))
     judged = []
     for i, strength in cands.items():
+        if min_y is not None and y0 + i < min_y:
+            continue
         above = max(sm[max(0, i - look_up):i])
         staff_above = above >= water_ref + STAFF_ABOVE * rng
         # Staff anywhere in the 1.5 ft above: true of the surface under a
@@ -1128,13 +1366,30 @@ def detect_waterline(image_bytes, cal, debug=None):
     reflection = best["rise"] is not None and best["rise"] >= REFLECT_RISE
     water_lim = water_ref + WATER_BELOW * rng
 
+    # On the board's band edge with the "1" under water there is no step in
+    # whiteness at the surface to find. There is one in plain brightness.
+    # Where it is found, that row is the surface: the two searches below
+    # work in whiteness and from there would only wander into the reflection
+    # (they took three of 880 synthetic cases a foot too deep).
+    board_end = None
+    if (not band and cal.get("band_top") is not None
+            and abs(level_at(cal, y0 + i + 1) - cal["band_top"]) <= BAND_TOP_TOL_FT):
+        end = _board_end_below(value, i, cal["px_per_ft"])
+        if end is not None:
+            j, drop = end
+            srt = sorted(value)
+            v_rng = max(1.0, srt[int(0.95 * (len(srt) - 1))] - srt[int(0.05 * (len(srt) - 1))])
+            best = dict(best, i=j, strength=min(best["strength"], drop / v_rng))
+            i = board_end = j
+            under_band = True
+
     # A wet band as dark as the water hides the surface from the candidate
     # search: the step from band to water is too small to be a candidate, so
     # the band top is chosen with nothing confirming it. Below an unconfirmed
     # choice, look up to 1.5 ft down for the surface's own signature (a
     # strong bright-to-dark edge, the dark side water, the staff's reflection
     # brightening beneath it) and take the strongest such edge if there is one.
-    if not reflection and not band:
+    if not reflection and not band and board_end is None:
         far = max(8, round(1.5 * cal["px_per_ft"]))
         found, found_edge = None, 0.0
         for j in range(i + dark_n, min(n - refl_n - dark_n - 2, i + far)):
@@ -1165,7 +1420,9 @@ def detect_waterline(image_bytes, cal, debug=None):
     lo, hi = max(2, i - 1), min(n - 2, i + w_down)
     edges = [(max(rows[j - 2], rows[j - 1]) - min(rows[j], rows[j + 1]), j)
              for j in range(lo, hi) if min(rows[j], rows[j + 1]) <= water_lim]
-    if edges:
+    if board_end is not None:
+        ref = board_end
+    elif edges:
         strongest = max(e for e, _ in edges)
         ref = max(j for e, j in edges if e >= 0.6 * strongest)
     else:
@@ -1232,6 +1489,38 @@ def read_one(image_bytes, camera=None):
         px_y, px_detail, px_q, flags = detect_waterline(image_bytes, cal)
         if px_y is None:
             raise ValueError(f"pixel waterline unavailable: {px_detail}")
+
+        # The wall beside the staff: water cannot be where it is visibly dry.
+        wall = wall_dry_extent(image_bytes, cal)
+        wall_used = None
+        if wall is not None and px_y < wall["dry_to_y"] - WALL_TOL_FT * cal["px_per_ft"]:
+            claimed = level_at(cal, px_y)
+            dry_level = level_at(cal, wall["dry_to_y"])
+            floor_y = wall["dry_to_y"] - WALL_TOL_FT * cal["px_per_ft"]
+            y2, d2, q2, f2 = detect_waterline(image_bytes, cal, min_y=floor_y)
+            reach = None if wall["to_limit"] else wall["dry_to_y"] + WALL_REACH_FT * cal["px_per_ft"]
+            if y2 is not None and (reach is None or y2 <= reach):
+                log.info("    staff read %.2f ft, but the wall beside it is dry down to %.2f ft — "
+                         "reading the staff below that", claimed, dry_level)
+                px_y, px_q = y2, q2
+                px_detail = f"{d2}; first read {claimed:.2f} ft, where the wall beside the staff is dry"
+                flags = dict(f2, under_band=True)
+                wall_used = "floor"
+            elif not wall["to_limit"]:
+                # Nothing on the staff marks the surface (a wet band runs
+                # into the water). The wall does: the surface is just under
+                # the last row that is still rock.
+                log.info("    staff read %.2f ft, but the wall beside it is dry down to %.2f ft and the "
+                         "staff shows no surface below — taking the level from the wall", claimed, dry_level)
+                px_y = wall["dry_to_y"] + WALL_FOOT_FT * cal["px_per_ft"]
+                px_q = 0.25
+                px_detail = (f"the staff is a wet band with no surface in it (first read {claimed:.2f} ft); "
+                             f"level taken from where the rock wall beside it stops being dry — an estimate")
+                flags = {"reflection": False, "band": False, "under_band": True, "wall": True}
+                wall_used = "estimate"
+            else:
+                raise ValueError(f"the staff reads {claimed:.2f} ft where the wall beside it is dry "
+                                 f"(to {dry_level:.2f} ft or lower), and shows no surface below that")
         px_level = level_at(cal, px_y)
         if not (floor <= px_level <= ceiling):
             raise ValueError(f"pixel level {px_level:.2f} outside {floor:.1f}..{ceiling:.1f} "
@@ -1247,7 +1536,7 @@ def read_one(image_bytes, camera=None):
                                  f"found at row {px_y:.0f} ({px_level:.2f} ft) is below the "
                                  f"reference rows, so high water does not explain it")
 
-        if flags.get("band"):
+        if flags.get("band") or flags.get("wall"):
             conf = "low"
         elif partial_rows is not None:
             # Read, but on a shorter registration than the calibration was
@@ -1271,6 +1560,8 @@ def read_one(image_bytes, camera=None):
             "reflection": bool(flags.get("reflection")),
             "wet_band": bool(flags.get("band")),
             "under_wet_band": bool(flags.get("under_band")),
+            "wall_dry_level": round(level_at(cal, wall["dry_to_y"]), 2) if wall else None,
+            "wall_used": wall_used,
             "registration_shift": round(dy, 1),
             "registration_corr": round(corr, 3) if corr is not None else None,
             "registration_rows": partial_rows,

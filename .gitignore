@@ -30,6 +30,8 @@ site/latestTroutCreek.json
 *.JPG
 *.JPEG
 *.png
+# ...except the rock-wall reference the gauge reader loads at run time
+!src/wall_ref/*.png
 
 # Claude Code memory
 .claude/

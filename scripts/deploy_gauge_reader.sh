@@ -56,6 +56,7 @@ $PIP install --quiet --target "$BUILD/pkg" \
   --only-binary=:all: --upgrade pillow requests pytz
 mkdir -p "$BUILD/pkg/src"
 cp src/__init__.py src/gauge_reader.py src/build_index.py "$BUILD/pkg/src/"
+cp -R src/wall_ref "$BUILD/pkg/src/"          # the rock-wall reference the reader checks the staff against
 (cd "$BUILD/pkg" && zip -q -r -X ../function.zip . -x '*.pyc' -x '*/__pycache__/*')
 echo "   package: $(du -h "$BUILD/function.zip" | cut -f1)"
 if [ -n "${BUILD_ONLY:-}" ]; then
