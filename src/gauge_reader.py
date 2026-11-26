@@ -2536,11 +2536,35 @@ def handler(event=None, context=None):
     that published, or first found photos it could not read, also rebuilds
     the date browser's index so the new photos are in it.
     """
+    if isinstance(event, dict) and event.get("selftest"):
+        return selftest(event.get("key"))
     outcome = main()
     if outcome:
         from src import build_index
         build_index.main()
     return {"outcome": outcome or "unchanged"}
+
+
+def selftest(key=None):
+    """
+    Read one photo (the newest from a calibrated camera unless a key is
+    given) and report what the reader makes of it, writing nothing. For
+    checking a deployment: invoke the Lambda with {"selftest": true}.
+    """
+    if not key:
+        dated = [(k, parse_timestamp(k)) for k in list_s3_images()
+                 if camera_id(k) in CALIBRATION and camera_id(k) not in IGNORE_CAMERAS]
+        key = max((kt for kt in dated if kt[1]), key=lambda kt: kt[1])[0]
+    image = fetch_image_bytes(key)
+    cal = calibration_for(camera_id(key), image_size(image))
+    out = {"key": key, "wall_reference_loaded": bool(cal and _wall_reference(cal))}
+    try:
+        r = read_one(image, camera_id(key))
+        out.update({k: r.get(k) for k in ("level", "confidence", "notes", "wall_dry_level", "wall_used",
+                                          "under_wet_band", "registration_corr", "registration_rows")})
+    except Exception as e:
+        out["skipped"] = str(e)
+    return out
 
 
 if __name__ == "__main__":
