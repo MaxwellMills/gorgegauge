@@ -196,6 +196,11 @@ async function loadGauge() {
         // older than the newest photo in the gallery; say so.
         text += " · a newer photo (" + d.unread.photo_time + ") could not be read — check the photos below";
         readAt.style.color = "#f97316";
+      } else if (d.estimate_note) {
+        // The staff could not be read (high water, or the river over the
+        // top of it) and the number comes from the rock wall instead.
+        text += " · " + d.estimate_note;
+        readAt.style.color = "#f97316";
       } else if (d.confidence === "low" && d.notes && /wet band/i.test(d.notes)) {
         // The reader's own cross-check (staff moved, river flow did not)
         // doubts this number. The notes line says so on wide screens only;

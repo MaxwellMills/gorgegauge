@@ -152,9 +152,48 @@ class HighWater(unittest.TestCase):
         self.assertIsNotNone(r["registration_rows"])
         self.assertNotEqual(r["confidence"], "high")
 
-    def test_staff_under_water_is_unreadable_not_misread(self):
+    def test_staff_reading_is_used_while_the_staff_can_be_read(self):
+        for level in (2.5, 4.5):
+            with self.subTest(level=level):
+                self.assertEqual(g.read_one(flooded(DRY, level), TRUSS)["method"], "pixels")
+
+
+class OverTheStaff(unittest.TestCase):
+    """
+    From about 6 ft too little board shows to read, and at 7 ft it is under
+    water. The level then comes from where the rock wall stops matching its
+    dry reference, as an estimate. "The water can go all the way to 6 feet
+    and even above the staff" (Max, 2026-11-26).
+    """
+
+    def test_top_of_the_staff_and_above(self):
+        for level in (6.0, 6.5, 7.0, 7.5, 8.5, 10.0):
+            for kind, image in (("muddy", flooded(DRY, level)), ("raised", raised(DRY, level))):
+                with self.subTest(level=level, water=kind):
+                    r = g.read_one(image, TRUSS)
+                    self.assertEqual(r["method"], "wall")
+                    self.assertAlmostEqual(r["level"], level, delta=0.2)
+                    self.assertEqual(r["confidence"], "low", "a wall estimate must never pass for a staff reading")
+                    self.assertEqual(r["over_staff"], level >= 7.0)
+
+    def test_wet_overcast_frame_too(self):
+        for level in (6.5, 8.0):
+            with self.subTest(level=level):
+                r = g.read_one(flooded(WET, level), TRUSS)
+                self.assertEqual(r["method"], "wall")
+                self.assertAlmostEqual(r["level"], level, delta=0.25)
+
+    def test_a_frame_unreadable_at_low_water_is_still_skipped(self):
+        # Sun on the wall, river at 1 ft: the wall has nothing to say below
+        # WALL_ONLY_MIN_FT and the frame must stay unread, not be guessed at.
         with self.assertRaises(ValueError):
-            g.read_one(flooded(DRY, 6.6, 376), TRUSS)
+            g.read_one(frame(GLARE), TRUSS)
+
+    def test_a_different_scene_gives_nothing(self):
+        blank = io.BytesIO()
+        Image.new("RGB", (1280, 720), (120, 110, 100)).save(blank, format="JPEG")
+        with self.assertRaises(ValueError):
+            g.read_one(blank.getvalue(), TRUSS)
 
 
 class WetStaff(unittest.TestCase):
@@ -350,6 +389,8 @@ class WholeRun(unittest.TestCase):
             level = self.levels[image_bytes.decode()]
             if level is None:
                 raise ValueError("pixel waterline unavailable: test")
+            if isinstance(level, dict):                # a canned sample, for readings that are not plain staff ones
+                return dict({"method": "pixels", "confidence": "high", "notes": "test"}, **level)
             return {"level": level, "method": "pixels", "confidence": "high", "notes": "test"}
         g.read_one = read_one
 
@@ -443,6 +484,34 @@ class WholeRun(unittest.TestCase):
         self.assertEqual(page["confidence"], "low")
         self.assertIn("wet band", page["notes"])
         self.assertEqual(page["baseline_level"], 1.1, "a forced reading became the baseline")
+
+    def test_river_over_the_staff_is_published_as_an_estimate(self):
+        self.photo("11262026090000", 5.2)
+        self.cfs = 3000.0
+        self.assertEqual(g.main(), "published")
+        self.cfs = 4200.0
+        self.photo("11262026130000", {"level": 7.6, "method": "wall", "confidence": "low", "over_staff": True})
+        self.assertEqual(g.main(), "published")
+        page = self.page()
+        self.assertEqual(page["level"], 7.6)
+        self.assertEqual(page["confidence"], "low")
+        self.assertIn("over the top of the staff", page["estimate_note"])
+        self.assertEqual(page["baseline_level"], 5.2, "an estimate from the wall became the trusted baseline")
+
+        # Back on the staff: the note goes.
+        self.cfs = 2900.0
+        self.photo("11272026090000", 5.0)
+        self.assertEqual(g.main(), "published")
+        self.assertNotIn("estimate_note", self.page())
+
+    def test_a_wall_estimate_still_has_to_get_past_the_gate(self):
+        # 1.1 ft, flow flat, and a frame the staff cannot read that the wall
+        # puts at 4 ft: not believed.
+        self.photo("11262026090000", 1.1)
+        g.main()
+        self.photo("11262026100000", {"level": 4.0, "method": "wall", "confidence": "low", "over_staff": False})
+        self.assertEqual(g.main(), "held")
+        self.assertEqual(self.page()["level"], 1.1)
 
     def test_stale_frames_do_not_vote(self):
         # A late run with a whole day of photos: only the last three hours count.
