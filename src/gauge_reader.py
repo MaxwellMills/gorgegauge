@@ -730,11 +730,29 @@ DEFAULT_CALIBRATION = {
         "staff_x": [544, 552],
         "staff_top_y": 223,
         "scan_bottom_y": 420,
-        "marks": {"6": 246.6, "5": 272.2, "4": 297.8, "3": 323.4, "2": 349.0, "1": 374.6},
+        # RECALIBRATED 2026-11-28 FROM THE NUMERALS THEMSELVES. They cannot
+        # be made out on a dry board, which is why the marks above came
+        # from two landmarks and the old camera. On a wet board and in
+        # infrared they are sharp, and in five photos (2026-11-27 10:28,
+        # 12:59 and 15:22, 2026-11-28 07:12 and 08:12) the bottom edges of
+        # the 6, 5, 4, 3 and 2 fall at calibration rows 249.8, 274.8, 299.8,
+        # 324.9 and 350.2, the same to a fifth of a row in every one. That
+        # is 25.09 px to the foot, not 25.6: the white stripe is on the
+        # rock, not in the staff's plane, and did not carry over from the
+        # old camera's view. The foot line is the bottom edge of its
+        # numeral, and the old marks sat above those edges by 1.1 rows at
+        # 2 ft and 3.2 rows at 6 ft, so the reader ran low: 0.03 ft at
+        # 1 ft, 0.05 at 2 ft, 0.13 at 6 ft. Max read each photo higher than
+        # it did (1.2 for 1.06, 2.25 for 2.08, 2.2 for 2.12). The marks
+        # below are the line through those edges, in the reader's
+        # convention (the first row under the edge). On them the anchor day
+        # of 2026-11-14 reads 1.03 ft, still 1.0 on the page; the board top
+        # is 7.07 ft. Were 246.6, 272.2, 297.8, 323.4, 349.0, 374.6.
+        "marks": {"6": 249.7, "5": 274.8, "4": 299.9, "3": 325.0, "2": 350.1, "1": 375.1},
         # Below the 2 ft numeral the board darkens to brown when it is wet
         # (rain, or a river that has just dropped); the edge of that band is
-        # at 1.92 ft in every wet frame. See WET BAND IMPOSTOR below.
-        "band_top": 1.92,
+        # at 1.96 ft in every wet frame. See WET BAND IMPOSTOR below.
+        "band_top": 1.96,
         # The rock wall either side of the staff and above it, from row 110
         # (about 11 ft by the staff's scale carried up the cliff) down to
         # just above the water on a 1.0 ft day: the per-pixel median of seven
@@ -1862,15 +1880,14 @@ def detect_waterline(image_bytes, cal, debug=None, min_y=None, max_y=None, highe
 # down. The reader measured to the bottom of the run and said 1.92 ft; the
 # river was at 2.1 and had not moved.
 #
-# A numeral is NUMERAL_TALL_FT tall and stands on its foot mark, so a bright
+# A numeral is NUMERAL_TALL_FT tall and its bottom edge is its foot mark, so a bright
 # run that starts where a numeral starts and goes on past its foot is
 # numeral plus mirror image, and the surface is the middle of the run. The
 # six photos of the day before, with the whole "2" showing, all have three
 # or more dark rows under its foot before any reflection begins, and their
 # runs are exactly a numeral long. Only looked for where the wall has
 # bracketed the surface, and only on wet board, where a numeral stands out.
-NUMERAL_TALL_FT = 0.47
-NUMERAL_TOP_FT = 0.45           # its top edge above its foot mark (the "2": 2.45 ft on six frames)
+NUMERAL_TALL_FT = 0.49          # top edge to bottom edge: 12.3 rows on the Truss, the same for all five
 MIRROR_PAST_FT = 0.07           # the run must pass the foot mark by this much
 MIRROR_CONTRAST = float(os.environ.get("MIRROR_CONTRAST", "30"))   # numeral over wet board, grey levels
 MIRROR_WET = 0.35               # board above the numeral no whiter than this, as a fraction of the range
@@ -1909,7 +1926,8 @@ def numeral_and_reflection(image_bytes, cal, min_y, max_y):
     tall = max(4, int(round(NUMERAL_TALL_FT * ppf)))
     past = max(2, int(round(MIRROR_PAST_FT * ppf)))
     for foot in range(int(cal["lowest_mark"]), int(cal["highest_mark"]) + 1):
-        yn = int(round(cal["a"] + cal["b"] * foot))             # the numeral's last row
+        # A mark is the first row under its numeral's bottom edge.
+        yn = int(math.floor(cal["a"] + cal["b"] * foot - 0.5))  # the numeral's last row
         board_rows = range(yn - 2 * tall + 1, yn - tall - 1)    # between it and the numeral above
         upper = range(yn - tall + 1, yn - tall // 2 + 1)        # its upper half
         if board_rows[0] not in prof or yn + 2 * tall + 4 not in prof:
@@ -1938,7 +1956,7 @@ def numeral_and_reflection(image_bytes, cal, min_y, max_y):
         # Measured down from the numeral's own top edge, which is the ruler
         # here: half the run below it. (The registration can be a row out,
         # as it was at 9:24, and the numeral is not.) Never below the foot.
-        level = max(foot + NUMERAL_TOP_FT - (run / 2.0 + 0.5) / ppf, foot - 0.5 / ppf)
+        level = max(foot + NUMERAL_TALL_FT - (run / 2.0) / ppf, float(foot))
         surface = cal["a"] + cal["b"] * level
         if min_y <= surface <= max_y:
             return {"y": surface, "foot": foot, "rows": run}
