@@ -69,6 +69,24 @@ def frame(name):
         return f.read()
 
 
+OLD = "865509053179515"      # the camera that watched the staff until 2026-11-14
+
+
+def old_frame(name, dx, dy):
+    """
+    A photo from the old camera, moved to its calibration frame's view. That
+    camera was re-aimed many times; (dx, dy) is where this photo's rock sits
+    relative to the calibration frame's, found by matching the rock around
+    the top of the staff.
+    """
+    img = Image.open(io.BytesIO(frame(name))).convert("RGB")
+    out = Image.new("RGB", img.size, (0, 0, 0))
+    out.paste(img, (-dx, -dy))
+    buf = io.BytesIO()
+    out.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def registered(name):
     img = Image.open(io.BytesIO(frame(name))).convert("RGB")
     cal = g.calibration_for(TRUSS, img.size)
@@ -205,6 +223,44 @@ class ReadByEye(unittest.TestCase):
         for name, level, tol, shows in READ_BY_EYE:
             with self.subTest(photo=name[16:], shows=shows):
                 self.assertAlmostEqual(g.read_one(frame(name), TRUSS)["level"], level, delta=tol)
+
+
+class ReflectionIsNotTheStaff(unittest.TestCase):
+    """
+    The old camera's summer photos: clear water, sun on it, the staff's
+    reflection bright and long. Levels are what a year of photos says the
+    staff reads at that day's flow (g.RATING_CURVE); the two from 07-17 and
+    07-29 were also checked by eye.
+    """
+
+    # file, dx, dy, level, what the reader said before 2026-11-28
+    IN_THE_REFLECTION = [
+        (f"{OLD}-60-4-07142026140031-W1004040.JPG", -4, -1, 1.55, 0.64),
+        (f"{OLD}-60-4-07172026140033-W1004070.JPG", -4, -1, 1.59, 0.69),
+        (f"{OLD}-50-4-07232026140037-W1004130.JPG", -3, -1, 1.55, 0.53),
+        (f"{OLD}-40-3-07292026140038-W1004190.JPG", -1, 0, 1.43, 0.58),
+        (f"{OLD}-10-4-08202026171932-W1004412.JPG", 1, 0, 1.01, 0.04),
+        (f"{OLD}-20-4-08272026163126-W1004481.JPG", 1, 0, 1.01, 0.09),
+        (f"{OLD}-60-4-10082026142406-W1004703.JPG", -1, -7, 0.98, None),
+    ]
+    # ... and three the cure must not spoil: the river really at the board's
+    # band edge, and two days with a stain on the staff above the water.
+    STILL_RIGHT = [
+        (f"{OLD}-10-4-06202026140037-W1003801.JPG", -5, -1, 1.93, "river at 2 ft, dry board"),
+        (f"{OLD}-10-4-11132026114128-W1004972.JPG", 0, -6, 1.0, "stain from 1.8 ft down"),
+        (f"{OLD}-10-4-10312026111712-W1004879.JPG", -1, -6, 1.01, "stain from 1.5 ft down"),
+    ]
+
+    def test_the_end_of_the_staff_not_the_end_of_its_reflection(self):
+        for name, dx, dy, level, was in self.IN_THE_REFLECTION:
+            with self.subTest(photo=name[16:], was=was):
+                r = g.read_one(old_frame(name, dx, dy), OLD)
+                self.assertAlmostEqual(r["level"], level, delta=0.15)
+
+    def test_a_surface_under_a_stain_is_still_found(self):
+        for name, dx, dy, level, shows in self.STILL_RIGHT:
+            with self.subTest(photo=name[16:], shows=shows):
+                self.assertAlmostEqual(g.read_one(old_frame(name, dx, dy), OLD)["level"], level, delta=0.12)
 
 
 class Storm(unittest.TestCase):

@@ -140,11 +140,14 @@ photos of this staff from the old camera, 394 to 5,240 cfs, two floods):
   * scripts/evaluate_archive.py reads the whole archive with the current
     reader and lists the photos furthest from that line. Those are the ones
     to look at next; each one settled by eye goes into READ_BY_EYE in the
-    tests. Known and not yet fixed, from the old camera's summer photos: in
-    clear water with the sun on it, the staff and its reflection can merge
-    below 2 ft and the end of the reflection is read as the surface (0.6 ft
-    on a river at 1.5). The gate holds those; the reader should not make
-    them.
+    tests.
+
+  * The staff's reflection. The first run of that script turned up eight
+    of the old camera's summer photos read in the reflection (0.0 to 0.7 ft
+    on a river at 1.0 to 2.0). Six are cured: which of two candidates is
+    the surface is now decided by whether the column between them is board
+    or water, not by which has more brightening under it (THE END OF THE
+    STAFF). The two left are described there.
 """
 
 import os
@@ -689,6 +692,10 @@ DEFAULT_CALIBRATION = {
         # 1 ft at 341.25, anchored to a 1.0 ft reading by eye on 2026-11-14;
         # 18.5 px/ft from the 2026-09-02 numeral spacing.
         "marks": {"6": 248.75, "5": 267.25, "4": 285.75, "3": 304.25, "2": 322.75, "1": 341.25},
+        # The same board as the Truss looks at: below the foot of the "2" it
+        # darkens when wet or stained. This camera puts that edge at 1.93 to
+        # 1.99 ft (five frames on 2026-11-10/11, the river near 1.3).
+        "band_top": 1.96,
         # Grey-level mean of columns 351-357, rows 228-311, in the calibration
         # frame. The frame is registered to this before it is read.
         "ref_x": [351, 358],
@@ -1352,7 +1359,42 @@ REFLECT_RISE = float(os.environ.get("REFLECT_RISE", "0.10"))  # brightening unde
 # frames from September to November 2026, sixteen have two confirmed
 # candidates and this changes only that one.
 SURFACE_REACH_FT = 0.4
-IMPOSTOR_RISE_RATIO = float(os.environ.get("IMPOSTOR_RISE_RATIO", "1.5"))
+# THE END OF THE STAFF (added 2026-11-28, from the old camera's summer
+# photos). In clear water with the sun on it the staff's reflection is
+# bright and long, and three rules above then picked an edge down in the
+# reflection over the plain end of the staff, reading 0.0 to 0.7 ft on a
+# river at 1.0 to 2.0 (eight of the 339 archive photos that read):
+#
+#   * "The surface has brightening under it; of two that do, a clearly
+#     stronger brightening wins." Water gets brighter with distance from the
+#     wall whatever is above it, so a faint edge a foot down in the
+#     reflection beat the end of the staff four times in July 2026. A lower
+#     candidate now displaces a higher one only on the board's calibrated
+#     band edge, which is the case that rule was written for, and only
+#     when what lies between them is board (see board_between): with the
+#     river really at the band edge, 2 ft, the old camera's photo of
+#     2026-06-20 has its darkest rows directly under the step.
+#   * "A candidate the reflection confirms beats one it does not", and "below
+#     an unconfirmed choice, look further down for the surface's signature."
+#     Both are for a surface under a band. Where the column between the two
+#     is water and not board, a strong step with staff directly above it is
+#     the end of the staff and the edge below it is in the reflection.
+#   * "Water-dark below" measures dark against the darkest tenth of the
+#     column, which is open river, so water in the wall's lee that was a
+#     shade brighter failed it. A strong staff-ending step may now sit on
+#     water up to WATER_BELOW_SOFT of the range.
+#
+# Not cured, one archive photo each: a reflection as bright as the board
+# with no dark line between them (2026-06-09 09:00, sun low on rippled
+# water), and sun glinting on the river well below the staff, which the
+# "nothing white below" test takes for more staff (2026-06-21 14:00).
+# Looking for white only within a numeral's reach cures the second and
+# breaks nine others: a staff half in shade is only white again far down.
+BOARD_UNDER_WATER = float(os.environ.get("BOARD_UNDER_WATER", "15"))
+STRONG_STEP = float(os.environ.get("STRONG_STEP", "0.60"))
+SOFT_STEP = float(os.environ.get("SOFT_STEP", "0.45"))
+WATER_BELOW_SOFT = float(os.environ.get("WATER_BELOW_SOFT", "0.45"))
+CORE_DARK = float(os.environ.get("CORE_DARK", "0.45"))
 BAND_TOP_TOL_FT = float(os.environ.get("BAND_TOP_TOL_FT", "0.12"))
 # Each numeral stands on its foot mark and is about half a foot tall. The
 # board between its top and the next foot mark (feet above its own mark) is
@@ -1557,6 +1599,18 @@ def detect_waterline(image_bytes, cal, debug=None, min_y=None, max_y=None, highe
             continue
         dark = statistics.median(dz)
         water_below = dark <= water_ref + WATER_BELOW * rng
+        # Do even the staff's brightest pixels go dark under the step? Under
+        # the top of a stain they do not (a white core survives it); under
+        # the end of the staff they do.
+        cz = sc[i + 1:i + 1 + dark_n]
+        core_dark = (c_rng >= 40 and len(cz) >= 3
+                     and statistics.median(cz) <= c_water + CORE_DARK * c_rng)
+        if (not water_below and core_dark and strength >= SOFT_STEP
+                and dark <= water_ref + WATER_BELOW_SOFT * rng):
+            # The staff ends here, on water a little brighter than the
+            # darkest tenth of the column (which is open river far below
+            # the staff): see THE END OF THE STAFF.
+            water_below = True
         run = 0
         white_below = False
         # Bracketed by the wall, white below the bracket is reflection.
@@ -1572,6 +1626,7 @@ def detect_waterline(image_bytes, cal, debug=None, min_y=None, max_y=None, highe
             "i": i, "strength": strength, "staff_above": staff_above,
             "staff_far_above": staff_far_above,
             "water_below": water_below, "white_below": white_below,
+            "core_dark": core_dark,
             "dark": (dark - water_ref) / rng, "rise": rise,
         })
 
@@ -1603,6 +1658,22 @@ def detect_waterline(image_bytes, cal, debug=None, min_y=None, max_y=None, highe
         if bt is None or abs(level_at(cal, y0 + idx + 1) - bt) > BAND_TOP_TOL_FT:
             return False
         return not wet_above_numeral(round(bt))
+
+    def board_between(a, b):
+        """
+        Is the column from just under index a down to index b board (wet,
+        or stained) rather than water? Board is at least about as bright as
+        the water under its end: 0 to 50 grey levels brighter in the wet and
+        stained frames of October and November 2026. A surface has its
+        darkest rows directly under it, 45 to 50 darker than the water a
+        foot further down in the old camera's summer photos. The line is
+        drawn between the two, at BOARD_UNDER_WATER.
+        """
+        under = value[b + 1:b + 4]
+        between = value[a + 2:b]
+        if len(under) < 2 or len(between) < 3:
+            return False
+        return min(between) >= sum(under) / len(under) - BOARD_UNDER_WATER
 
     def numeral_in_band(idx):
         """
@@ -1639,13 +1710,19 @@ def detect_waterline(image_bytes, cal, debug=None, min_y=None, max_y=None, highe
         # band passes the plain tests but has stained staff under it, not a
         # reflection; the surface has both.
         best = min(confirmed, key=lambda c: c["i"])
+        # ... unless the staff plainly ends above it, on water and not on
+        # more board: see THE END OF THE STAFF.
+        ends = [c for c in passing if c["i"] < best["i"] and c["strength"] >= STRONG_STEP
+                and not board_between(c["i"], best["i"])]
         lower = sorted((c for c in confirmed if c["i"] > best["i"]), key=lambda c: c["i"])
-        if lower:
+        if ends:
+            best = min(ends, key=lambda c: c["i"])
+        elif lower:
             nxt = lower[0]
             gap_ft = (nxt["i"] - best["i"]) / cal["px_per_ft"]
             if SURFACE_REACH_FT < gap_ft <= 1.5:
-                if (nxt["rise"] >= IMPOSTOR_RISE_RATIO * best["rise"]
-                        or (on_band_edge(best["i"]) and nxt["rise"] >= best["rise"])):
+                if (on_band_edge(best["i"]) and nxt["rise"] >= best["rise"]
+                        and board_between(best["i"], nxt["i"])):
                     under_band = True
                     best = nxt
     elif passing:
@@ -1703,6 +1780,8 @@ def detect_waterline(image_bytes, cal, debug=None, min_y=None, max_y=None, highe
             rise_j = (sum(rz) / len(rz) - dark_j) / rng if len(rz) >= 4 else None
             if rise_j is not None and rise_j >= REFLECT_RISE and edge > found_edge:
                 found, found_edge = j, edge
+        if found is not None and not board_between(i, found):
+            found = None            # water all the way down from the choice: an edge in the reflection
         if found is not None:
             best = dict(best, i=found, rise=None, strength=found_edge / rng)
             i = found
@@ -1896,10 +1975,12 @@ def _read_staff(image_bytes, cal, frame):
                                  f"reference rows, so high water does not explain it")
             wall_rows = by_wall[1]
 
-    if wall_rows is not None and not flags.get("wall") and (flags.get("band") or px_q < 0.20):
+    if (wall_rows is not None and wall_used is None and not flags.get("wall")
+            and (flags.get("band") or px_q < 0.20)):
         # Registered on the wall because the staff does not look like its
-        # reference: that is a wet board when the staff then reads cleanly,
-        # and glare or shadow on it when it does not.
+        # reference: that is a wet board when the staff then reads cleanly
+        # or the wall puts the water in the same place, and glare or shadow
+        # on the staff when neither is so.
         raise ValueError(f"{mismatch}; the wall beside the staff matches, but the staff gives "
                          f"no clear waterline ({px_detail})")
 
