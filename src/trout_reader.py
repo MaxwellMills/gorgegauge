@@ -989,15 +989,17 @@ def process(frames, previous, flow_rise=None, fetch=fetch_image_bytes):
     return payload, events, closeup
 
 
-def main():
+def main(reread=False):
     """
     One run. Returns "published" when the page's JSON changed, None when it
-    did not (no new photo, or nothing new to say).
+    did not (no new photo, or nothing new to say). reread (or REREAD=1)
+    forgets the page's state and starts again from a few days back: for
+    after a change to the reader.
     """
     if DRY_RUN:
         log.info("DRY_RUN is set: nothing will be written to S3.")
     previous = read_json(OUTPUT_KEY, {})
-    if REREAD or previous.get("reader_version") != READER_VERSION:
+    if REREAD or reread or previous.get("reader_version") != READER_VERSION:
         previous = {}
     frames = list_frames()
     if not frames:
@@ -1022,8 +1024,11 @@ def main():
     if series and any(e["outcome"] == "read" for e in events):
         payload["usgs_cfs"] = series[-1][1]              # the flow at Underwood when the number was read
 
-    # The grid goes on the newest photo that shows the staff, believed or not.
-    if closeup and closeup[0] != previous.get("closeup_key"):
+    # The grid goes on the newest photo that shows the staff, believed or
+    # not. It is drawn again when that photo's reading comes to be believed
+    # (a held photo is read again every run), so the waterline goes on it.
+    drawn = round_tenth(level_of(closeup[3])) if closeup and closeup[3] is not None else None
+    if closeup and (closeup[0] != previous.get("closeup_key") or drawn != previous.get("closeup_level")):
         key, taken, frame, length = closeup
         try:
             jpeg = render_closeup(fetch_image_bytes(key), frame, taken.strftime("%b %-d, %-I:%M %p"), length)
@@ -1040,7 +1045,7 @@ def main():
                 "closeup_key": key,
                 "closeup_taken": taken.isoformat(),
                 "closeup_time": taken.strftime("%b %-d, %-I:%M %p"),
-                "closeup_level": round_tenth(level_of(length)) if length is not None else None,
+                "closeup_level": drawn,
             })
         except Exception as e:
             log.warning("Close-up not rendered: %s", e)
@@ -1057,6 +1062,8 @@ def main():
         history = read_json(HISTORY_KEY, [])
         if not isinstance(history, list):
             history = []
+        again = {e["taken"].strftime(STAMP_FMT) for e in reads}       # a photo read again replaces its entry
+        history = [h for h in history if h.get("photo_stamp") not in again]
         for e in reads:
             history.append({
                 "photo_stamp": e["taken"].strftime(STAMP_FMT),
@@ -1070,6 +1077,7 @@ def main():
                 "usgs_cfs": payload.get("usgs_cfs"),
                 "reader_version": READER_VERSION,
             })
+        history.sort(key=lambda h: datetime.strptime(h["photo_stamp"], STAMP_FMT))
         put_json(HISTORY_KEY, history[-HISTORY_MAX:], max_age=300)
     print(json.dumps(payload, indent=2))
     return "published"
@@ -1092,7 +1100,7 @@ def handler(event=None, context=None):
     """AWS Lambda entry point (scripts/deploy_trout_reader.sh puts it on a schedule)."""
     if isinstance(event, dict) and event.get("selftest"):
         return selftest(event.get("key"))
-    return {"outcome": main() or "unchanged"}
+    return {"outcome": main(reread=bool(isinstance(event, dict) and event.get("reread"))) or "unchanged"}
 
 
 if __name__ == "__main__":
