@@ -84,6 +84,9 @@ class Site:
             self.posts.append(url)
             route.fulfill(status=self.status, content_type="application/json", body="{}",
                           headers={"access-control-allow-origin": "*"})
+        elif url.startswith("https://account.revealcellcam.com/gallery"):
+            imgs = "".join(f'<img src="{PHOTOS}{n}?X-Amz-Signature=abc">' for n in [NEW] + OLD + [OTHER])
+            route.fulfill(status=200, content_type="text/html", body=f"<!doctype html><html><body>{imgs}</body></html>")
         elif url.startswith(PHOTOS):
             route.fulfill(status=200, content_type="image/jpeg", body=b"")
         else:
@@ -189,6 +192,15 @@ class AskingForAPhoto(unittest.TestCase):
         self.assertFalse(scraper.is_the_answer(OLD[1], known))          # already on the page
         self.assertFalse(scraper.is_the_answer(f"{TRUSS}-76-4-11282026131502-V-SYFW00349.jpg", known))   # its own motion photo
         self.assertEqual(str(scraper.photo_taken(NEW)), "2026-11-28 13:15:02")
+
+    def test_a_gallery_that_never_goes_quiet_is_still_scraped(self):
+        # What ended the first live run: the site kept talking to its server
+        # after the request, and the wait for silence was fatal.
+        self.serve()
+        self.page.goto(scraper.GALLERY_URL)
+        with mock.patch.object(self.page, "wait_for_load_state", side_effect=scraper.PlaywrightTimeout("never idle")):
+            urls = scraper.extract_latest_10_image_urls(self.page)
+        self.assertEqual([scraper.photo_name(u) for u in urls], [NEW] + OLD + [OTHER])
 
     def _quick(self, call):
         """request_photo with the dialog wait cut from ten seconds to one."""

@@ -90,7 +90,14 @@ def build_s3_key(category: str, image_url: str) -> str:
 
 
 def extract_latest_10_image_urls(page) -> list[str]:
-    page.wait_for_load_state("networkidle", timeout=30000)
+    # The page does not always go quiet: for some minutes after a photo has
+    # been requested the site keeps asking its server about it, and on
+    # 2026-11-28 waiting for silence here timed out and ended the run with
+    # the photos on the screen. Quiet is a courtesy; the photos are the point.
+    try:
+        page.wait_for_load_state("networkidle", timeout=30000)
+    except PlaywrightTimeout:
+        print("The gallery page did not go quiet in 30 s; scraping what is on it.")
 
     page.wait_for_selector("img", timeout=30000)
 
