@@ -15,6 +15,17 @@
   <meta name="twitter:description" content="Live trail cam images for Trout Creek on the White Salmon River, WA." />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="stylesV2.css?v=20260921" />
+  <style>
+    /* The staff with the foot grid drawn on is the main thing on this page:
+       nobody can read the numerals from the camera, so it is shown large. */
+    .trout-body { align-items: flex-start; }
+    .gauge-strip .trout-closeup { height: 34rem; max-width: 60%; object-fit: contain; }
+    .trout-hint { font-size: 0.7rem; color: #64748b; margin-top: 0.5rem; }
+    @media (max-width: 700px) {
+      .trout-body { flex-direction: column; }
+      .gauge-strip .trout-closeup { height: auto; width: 100%; max-width: 100%; align-self: stretch; }
+    }
+  </style>
 </head>
 
 <body data-location="Trout Creek">
@@ -39,6 +50,27 @@
   </header>
 
   <main>
+    <!-- Staff reading and the foot grid — hidden until JS loads troutCreekGauge.json -->
+    <section class="gauge-strip" id="gaugeStrip">
+      <div class="gauge-body trout-body">
+        <div class="gauge-main">
+          <div class="gauge-head">
+            <div class="gauge-reading">
+              <span class="gauge-num" id="gaugeNumber">—</span><span class="gauge-unit"> ft</span>
+            </div>
+            <span class="gauge-trend" id="gaugeTrend"></span>
+          </div>
+          <div class="gauge-footer">
+            <span class="gauge-read-at" id="gaugeReadAt"></span>
+          </div>
+          <div class="trout-hint" id="gaugeHint"></div>
+        </div>
+        <!-- The newest photo of the staff, enlarged, with a line at every
+             foot and a tick at every tenth. Tap to enlarge. -->
+        <img id="gaugeCloseup" class="gauge-closeup trout-closeup" alt="" style="display:none" />
+      </div>
+    </section>
+
     <section class="gallery-section">
       <div id="status" class="status">Loading…</div>
       <div id="gallery" class="gallery-grid"></div>
@@ -89,6 +121,60 @@
   window.GORGEGAUGE_LOCATION_LABEL = "Trout Creek";
 </script>
 <script src="appv5.js"></script>
+<script>
+  // Staff reading (src/trout_reader.py writes troutCreekGauge.json and the
+  // gridded close-up). The number is shown when the reader believed a photo;
+  // the grid is drawn on the newest photo either way.
+  (async function loadTroutGauge() {
+    try {
+      const res = await fetch("/troutCreekGauge.json?v=" + Date.now(), { cache: "no-store" });
+      if (!res.ok) return;                       // no reading yet: strip stays hidden
+      const d = await res.json();
+      if (d.level == null && !d.closeup_url) return;
+      document.getElementById("gaugeStrip").style.display = "block";
+
+      const num = document.getElementById("gaugeNumber");
+      if (d.level != null) {
+        num.textContent = parseFloat(d.level).toFixed(1);
+        num.style.color = "#3b82f6";
+      }
+
+      const trend = document.getElementById("gaugeTrend");
+      if (d.level != null && d.previous_level != null) {
+        const diff = Math.round((d.level - d.previous_level) * 10) / 10;
+        if (Math.abs(diff) < 0.15) { trend.textContent = "→ Stable"; trend.style.color = "#9ca3af"; }
+        else if (diff > 0) { trend.textContent = "↑ +" + diff.toFixed(1) + " ft"; trend.style.color = "#f97316"; }
+        else { trend.textContent = "↓ " + diff.toFixed(1) + " ft"; trend.style.color = "#22c55e"; }
+      }
+
+      const readAt = document.getElementById("gaugeReadAt");
+      if (d.read_at) {
+        let text = "Read from the " + d.read_at.replace(/^(.*) at (.*)$/, "$2 photo, $1");
+        const seen = d.checked_at_iso || d.read_at_iso;      // newest photo the reader settled
+        const ageH = seen ? (Date.now() - new Date(seen).getTime()) / 3600000 : null;
+        if (ageH != null && isFinite(ageH) && ageH > 36) text += " · no new photos since";
+        readAt.textContent = text;
+      }
+      const hint = document.getElementById("gaugeHint");
+      if (d.unread && d.unread.photo_time) {
+        hint.textContent = "Newest photo (" + d.unread.photo_time + ") not read. Check it against the grid.";
+      }
+
+      const img = document.getElementById("gaugeCloseup");
+      if (d.closeup_url) {
+        const url = d.closeup_url + "?v=" + encodeURIComponent(d.closeup_taken || Date.now());
+        const cap = "Trout Creek staff with foot grid" + (d.closeup_time ? ", " + d.closeup_time : "");
+        img.src = url;
+        img.alt = cap;
+        img.title = cap + " (tap to enlarge)";
+        img.style.display = "block";
+        img.onclick = function () { if (typeof openLightbox === "function") openLightbox(url, cap); };
+      }
+    } catch (e) {
+      // Reading unavailable: strip stays hidden, the gallery still loads
+    }
+  })();
+</script>
 
 </body>
 </html>
