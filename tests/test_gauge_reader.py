@@ -47,7 +47,9 @@ TRUSS = "016578004123334"
 DRY = f"{TRUSS}-94-4-11252026155848-V-SYFW00294.jpg"     # 2026-11-25 15:58, dry staff, 0.98 ft
 FOG = f"{TRUSS}-91-3-11262026092337-C-SYFW00297.jpg"     # 2026-11-26 09:23, fog, wet staff
 WET = f"{TRUSS}-88-4-11262026105931-OD-SYFW00312.jpg"    # 2026-11-26 10:59, the 1.9 ft misread
-GLARE = f"{TRUSS}-99-4-11252026092439-C-SYFW00283.jpg"   # 2026-11-25 09:24, sun on the wall
+GLARE = f"{TRUSS}-99-4-11252026092439-C-SYFW00283.jpg"   # 2026-11-25 09:24, sun on the wall, 0.98 ft that day
+WASHED = f"{TRUSS}-100-4-11202026092430-C-SYFW00206.jpg" # 2026-11-20 09:24, sun full on staff and rock alike
+SHADOW = f"{TRUSS}-100-4-11142026122734-SYFW00138.jpg"   # 2026-11-14 12:27, staff half in sun; 1.0 ft that day
 STORM = f"{TRUSS}-77-3-11272026152204-V-SYFW00343.jpg"   # 2026-11-27 15:22, brown water at the foot of the "2"
 NIGHT = f"{TRUSS}-76-4-11282026071228-OD-SYFW00346.jpg"  # 2026-11-28 07:12, infrared, a third of the "2" covered
 
@@ -92,14 +94,41 @@ def flooded(name, level, surface_row=None):
     return out.getvalue()
 
 
-def raised(name, level):
+def wet_board(name):
+    """
+    The frame with the WHOLE board wet: dark, with only the numerals bright.
+    That is how the staff looks in every photo the old camera took of it in
+    flood (2026-03-16 to 18, river falling through 5.3 to 4.3 ft), and it
+    does not match the dry reference the reader registers on. The frame's
+    own wet stretch between the "3" and the "2" is copied over each stretch
+    between numerals above it and over the top of the board.
+    """
+    img, cal = registered(name)
+
+    def row(ft):
+        return int(round(cal["a"] + cal["b"] * ft))
+
+    x0, x1 = 540, 558
+    patch = img.crop((x0, row(2.90), x1, row(2.52)))
+    for foot in (3, 4, 5, 6):
+        top = row(foot + 0.90)
+        img.paste(patch.resize((x1 - x0, row(foot + 0.52) - top)), (x0, top))
+    top = cal["staff_top_y"] + 1
+    img.paste(patch.resize((x1 - x0, max(2, row(6.52) - top))), (x0, top))
+    return img
+
+
+def raised(name, level, wet=False):
     """
     The frame with its own water (dark strip under the surface, reflections
     and all) moved up to `level` ft: the river higher on the same day, in
-    the same light, with the staff in the same state. Lossless, so the
-    frame is not put through JPEG a second time.
+    the same light, with the staff in the same state (or, with wet=True,
+    with the whole board wet). Lossless, so the frame is not put through
+    JPEG a second time.
     """
     img, cal = registered(name)
+    if wet:
+        img = wet_board(name)
     surface = int(g.read_one(frame(name), TRUSS)["pixel_waterline_y"])
     top = int(round(cal["a"] + cal["b"] * level))
     W, H = img.size
@@ -130,13 +159,52 @@ class KnownFrames(unittest.TestCase):
         self.assertAlmostEqual(r["level"], 1.10, delta=0.08)
         self.assertTrue(r["under_wet_band"])
 
-    def test_glare_frame_is_skipped(self):
-        with self.assertRaises(ValueError):
-            g.read_one(frame(GLARE), TRUSS)
+    def test_glare_on_the_staff_with_the_wall_still_matching(self):
+        # The staff does not match its reference (0.59) but the wall beside
+        # it does, and registered on the wall the staff reads the 0.98 ft the
+        # dry frame six hours later gives. Skipped until 2026-11-28.
+        r = g.read_one(frame(GLARE), TRUSS)
+        self.assertAlmostEqual(r["level"], 0.98, delta=0.08)
+        self.assertNotEqual(r["confidence"], "high")
+
+    def test_frames_the_sun_has_really_spoiled_are_skipped(self):
+        # The wall matches in both; the staff gives nothing clean. The second
+        # would read 1.9 ft on a 1.0 ft river as "an upper bound".
+        for name in (WASHED, SHADOW):
+            with self.subTest(frame=name):
+                with self.assertRaises(ValueError):
+                    g.read_one(frame(name), TRUSS)
 
     def test_camera_without_calibration_is_skipped_without_a_model_key(self):
         with self.assertRaises(ValueError):
             g.read_one(frame(DRY), "000000000000000")
+
+
+# Real photos whose level has been read by eye off the numerals. This list is
+# meant to grow: when scripts/evaluate_archive.py turns up a photo the reader
+# gets wrong, fix the reader and add the photo here with what it shows.
+READ_BY_EYE = [
+    # file, level, tolerance, what the photo shows
+    (f"{TRUSS}-82-3-11272026092420-C-SYFW00331.jpg", 1.95, 0.10, "water at the foot of the 2, board wet to under the 3"),
+    (f"{TRUSS}-81-3-11272026102817-OD-SYFW00332.jpg", 1.95, 0.10, "the same an hour later"),
+    (f"{TRUSS}-80-3-11272026120436-V-SYFW00335.jpg", 1.95, 0.10, "the 2 runs straight into its own reflection"),
+    (f"{TRUSS}-78-4-11272026125935-V-SYFW00337.jpg", 1.95, 0.10, "foot of the 2"),
+    (f"{TRUSS}-77-3-11272026134421-V-SYFW00341.jpg", 1.95, 0.10, "foot of the 2, bright brown water under it"),
+    (STORM, 1.95, 0.10, "foot of the 2"),
+    (NIGHT, 2.12, 0.12, "infrared; the foot of the 2 under water, the rest of it showing"),
+    (f"{TRUSS}-76-4-11282026081238-OD-SYFW00347.jpg", 1.98, 0.10, "an hour on and falling: the whole 2 showing again"),
+    (DRY, 0.98, 0.05, "dry board, flat water"),
+    (GLARE, 0.98, 0.08, "the same day, sun on the staff"),
+    (WET, 1.10, 0.08, "wet band from the 2 down; published as 1.9 on 2026-11-26"),
+]
+
+
+class ReadByEye(unittest.TestCase):
+
+    def test_every_photo_read_by_eye(self):
+        for name, level, tol, shows in READ_BY_EYE:
+            with self.subTest(photo=name[16:], shows=shows):
+                self.assertAlmostEqual(g.read_one(frame(name), TRUSS)["level"], level, delta=tol)
 
 
 class Storm(unittest.TestCase):
@@ -171,6 +239,15 @@ class Storm(unittest.TestCase):
             with self.subTest(level=level):
                 r = g.read_one(raised(NIGHT, level), TRUSS)
                 self.assertAlmostEqual(r["level"], level, delta=0.25)
+
+    def test_a_board_wet_from_top_to_bottom_is_still_read(self):
+        # Went unread from 2 to 3.4 ft: "does not match the calibrated view".
+        for name in (STORM, NIGHT):
+            for level in (2.3, 3.0, 3.8, 4.6, 5.5):
+                with self.subTest(frame=name[16:30], level=level):
+                    r = g.read_one(raised(name, level, wet=True), TRUSS)
+                    self.assertAlmostEqual(r["level"], level, delta=0.25)
+                    self.assertNotEqual(r["confidence"], "high")
 
 
 class HighWater(unittest.TestCase):
@@ -222,10 +299,11 @@ class OverTheStaff(unittest.TestCase):
                 self.assertAlmostEqual(r["level"], level, delta=0.25)
 
     def test_a_frame_unreadable_at_low_water_is_still_skipped(self):
-        # Sun on the wall, river at 1 ft: the wall has nothing to say below
-        # WALL_ONLY_MIN_FT and the frame must stay unread, not be guessed at.
+        # Sun on staff and wall, river at 1 ft: the wall has nothing to say
+        # below WALL_ONLY_MIN_FT and the frame must stay unread, not be
+        # guessed at.
         with self.assertRaises(ValueError):
-            g.read_one(frame(GLARE), TRUSS)
+            g.read_one(frame(WASHED), TRUSS)
 
     def test_a_different_scene_gives_nothing(self):
         blank = io.BytesIO()
@@ -375,6 +453,44 @@ class Plausibility(unittest.TestCase):
             {"level": 1.1, "usgs_cfs": 514.0, "confidence": "high", "read_at_iso": "2026-11-20T12:00:00-08:00"},
         ]
         self.assertEqual(g.levels_at_similar_flow(history, 514.0), [1.1])
+
+
+class Rating(unittest.TestCase):
+    """The staff against the flow, from a year of the old camera's photos."""
+
+    def test_the_line_goes_through_what_the_archive_shows(self):
+        self.assertAlmostEqual(g.rating_level(430), 1.0, delta=0.05)
+        self.assertAlmostEqual(g.rating_level(860), 2.35, delta=0.1)
+        self.assertAlmostEqual(g.rating_level(2780), 4.95, delta=0.01)
+        self.assertIsNone(g.rating_level(4500), "the staff is under water: nothing to compare with")
+        self.assertIsNone(g.rating_level(200))
+
+    def test_a_reading_in_the_reflection_is_held_with_no_baseline_at_all(self):
+        # 2026-11-28 07:12: 0.67 ft at 860 cfs. And three from the archive.
+        for level, cfs in ((0.67, 860), (0.04, 851), (0.26, 653), (0.53, 546)):
+            with self.subTest(level=level, cfs=cfs):
+                held = g.check_plausibility(level, datetime(2026, 11, 28, 7, 12), cfs, {})
+                self.assertIsNotNone(held)
+                self.assertEqual(held["rule"], "rating")
+
+    def test_a_stain_or_the_stripe_read_as_water_is_held(self):
+        for level, cfs in ((2.53, 399), (2.91, 756), (1.77, 443)):
+            with self.subTest(level=level, cfs=cfs):
+                self.assertEqual(g.check_plausibility(level, None, cfs, {})["rule"], "rating")
+
+    def test_real_readings_pass_storm_or_summer(self):
+        # The Truss in the storm of 2026-11-26/28 (under the line), the line
+        # itself, and the flood photos of March 2026.
+        for level, cfs in ((0.98, 430), (1.08, 520), (1.96, 741), (1.92, 764), (2.08, 860), (2.25, 860),
+                           (1.55, 546), (2.7, 944), (3.5, 1460), (4.3, 2530), (5.3, 3060), (6.5, 3000)):
+            with self.subTest(level=level, cfs=cfs):
+                self.assertIsNone(g.check_plausibility(level, None, cfs, {}))
+
+    def test_this_readers_own_history_at_the_flow_overrules_the_line(self):
+        history = [{"level": 2.9, "usgs_cfs": q, "confidence": "high", "reader_version": g.READER_VERSION}
+                   for q in (740, 760, 780)]
+        self.assertIsNotNone(g.check_plausibility(2.9, None, 756, {}, []))
+        self.assertIsNone(g.check_plausibility(2.9, None, 756, {}, history))
 
 
 class FakeS3:

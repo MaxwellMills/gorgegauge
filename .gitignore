@@ -46,3 +46,5 @@ site/latestTroutCreek.json
 site/pulse/*.json
 site/pulse/terrain.png
 site/husumGaugeHistory.json
+# scripts/evaluate_archive.py's cache of readings
+.archive_eval.json

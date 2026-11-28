@@ -116,6 +116,35 @@ Revised 2026-11-26, ahead of the first storm with the Truss as the only camera:
     What is left: fog thick enough to flatten the board against the water,
     and flat muddy water in the band, where the reading stays at the band
     edge as an upper bound.
+
+Revised 2026-11-28, in the first storm, against the photo archive (1,995
+photos of this staff from the old camera, 394 to 5,240 cfs, two floods):
+
+  * Storm water. Brown water is bright under the surface and the staff's
+    reflection starts at once, so the surface failed the "water-dark below"
+    test while the lower edge of a numeral's reflection passed it. When the
+    wall beside the staff goes under higher than it does at low water, the
+    staff is read between the wall's two bounds and the highest step there
+    is the surface (THE WALL FROM THE OTHER SIDE; NUMERAL GOING UNDER).
+
+  * A wet board. After a peak, and in every flood photo in the archive, the
+    whole board is dark with only the numerals bright, and does not match
+    its dry reference. Such a frame is registered on the rock beside the
+    staff instead of being thrown out (REGISTERING ON THE WALL).
+
+  * The staff against the flow. A line through a year of readings says
+    what the staff reads at each flow at Underwood; a reading the river
+    cannot have produced at that flow is held with no baseline needed (THE
+    STAFF AGAINST THE FLOW).
+
+  * scripts/evaluate_archive.py reads the whole archive with the current
+    reader and lists the photos furthest from that line. Those are the ones
+    to look at next; each one settled by eye goes into READ_BY_EYE in the
+    tests. Known and not yet fixed, from the old camera's summer photos: in
+    clear water with the sun on it, the staff and its reflection can merge
+    below 2 ft and the end of the reflection is read as the surface (0.6 ft
+    on a river at 1.5). The gate holds those; the reader should not make
+    them.
 """
 
 import os
@@ -1144,24 +1173,12 @@ WALL_ONLY_FOOT_FT = float(os.environ.get("WALL_ONLY_FOOT_FT", "0.1"))  # surface
 WALL_REGISTER = int(os.environ.get("WALL_REGISTER", "6"))              # calibration rows searched either way
 
 
-def wall_level(image_bytes, cal):
+def _wall_register(px, W, H, cal, cols, ref_rows, r0, r1):
     """
-    The level from the wall alone, or None. cal is the camera's calibration
-    for this frame size; its registration, if any, is ignored. Returns
-    {"level", "y" (frame row of the surface), "shift" (frame pixels),
-    "rows" (how many rows of wall matched)}.
+    Slide the wall reference (calibration rows r0..r1) up and down the frame
+    for the most matching rows, then try a column or two sideways. Returns
+    (matching rows, dy in calibration rows, match profile) or None.
     """
-    from io import BytesIO
-    from PIL import Image
-
-    ref = _wall_reference(cal)
-    if ref is None:
-        return None
-    cols, ref_rows = ref
-    r0, r1 = cal["wall"]["rows"]
-    img = Image.open(BytesIO(image_bytes)).convert("L")
-    W, H = img.size
-    px = img.load()
     kx, ky = cal["kx"], cal["ky"]
 
     def profile(dy, dx):
@@ -1186,6 +1203,70 @@ def wall_level(image_bytes, cal):
         good = sum(1 for v in prof if v >= WALL_MATCH)
         if good > best[0]:
             best = (good, best[1], prof)
+    return best
+
+
+# REGISTERING ON THE WALL (added 2026-11-28, from the old camera's flood
+# photos). The staff's own reference is the dry upper board. In every photo
+# of this staff after a peak (2026-03-16 to 18, river falling through 5.3 to
+# 4.3 ft) the whole board is wet: dark, with only the numerals, their
+# underlines and the tick marks bright. Against the dry reference that scores
+# 0.55 to 0.69 and the frame was thrown out as "does not match the calibrated
+# view"; a Truss storm frame with its board made wet the same way scored 0.797
+# against a floor of 0.80 and went unread from 2 to 3.4 ft. The camera has
+# not moved when that happens, and the rock around the staff says so: it is
+# matched against its own reference instead, and the frame is read at the
+# shift the wall gives. WALL_REGISTER_MIN_ROWS of the wall beside the staff
+# must match, far more than glare or fog leave (see the tests).
+WALL_REGISTER_MIN_ROWS = int(os.environ.get("WALL_REGISTER_MIN_ROWS", "45"))
+
+
+def register_by_wall(image_bytes, cal):
+    """
+    Vertical offset of the frame from the calibration frame by the rock wall
+    beside the staff, for a frame whose staff does not match its reference.
+    Returns (dy in frame pixels, matching rows) or None.
+    """
+    from io import BytesIO
+    from PIL import Image
+
+    ref = _wall_reference(cal)
+    if ref is None:
+        return None
+    cols, ref_rows = ref
+    top = cal["wall"]["rows"][0]
+    r0, r1 = cal["wall"].get("bound_rows") or cal["wall"]["rows"]
+    img = Image.open(BytesIO(image_bytes)).convert("L")
+    W, H = img.size
+    best = _wall_register(img.load(), W, H, cal, cols, ref_rows[r0 - top:r1 - top], r0, r1)
+    if best is None or best[0] < WALL_REGISTER_MIN_ROWS:
+        return None
+    return best[1] * cal["ky"], best[0]
+
+
+def wall_level(image_bytes, cal):
+    """
+    The level from the wall alone, or None. cal is the camera's calibration
+    for this frame size; its registration, if any, is ignored. Returns
+    {"level", "y" (frame row of the surface), "shift" (frame pixels),
+    "rows" (how many rows of wall matched)}.
+    """
+    from io import BytesIO
+    from PIL import Image
+
+    ref = _wall_reference(cal)
+    if ref is None:
+        return None
+    cols, ref_rows = ref
+    r0, r1 = cal["wall"]["rows"]
+    img = Image.open(BytesIO(image_bytes)).convert("L")
+    W, H = img.size
+    px = img.load()
+    kx, ky = cal["kx"], cal["ky"]
+
+    best = _wall_register(px, W, H, cal, cols, ref_rows, r0, r1)
+    if best is None:
+        return None
     good, dy, prof = best
     if good < WALL_ONLY_MIN_ROWS:
         return None
@@ -1697,18 +1778,31 @@ def _read_staff(image_bytes, cal, frame):
     The staff's column: registration, waterline, the wall as a check on it.
     Raises ValueError when the frame cannot be read this way.
     """
+    base = cal
     dy, corr = register_frame(image_bytes, cal)
     partial_rows = None
+    wall_rows = None            # set when the frame is registered on the wall, not the staff
+    mismatch = None
     if corr is not None:
         if corr < cal["min_corr"]:
             mismatch = (f"frame does not match the calibrated view "
                         f"(correlation {corr:.2f} at shift {dy:+.0f} px)")
             upper = register_upper(image_bytes, cal)
-            if upper is None:
-                raise ValueError(mismatch)
-            dy, corr, partial_rows = upper
-            log.info("    registered on the top %d reference rows only: shift %+.0f px, "
-                     "correlation %.2f", partial_rows, dy, corr)
+            if upper is not None:
+                dy, corr, partial_rows = upper
+                log.info("    registered on the top %d reference rows only: shift %+.0f px, "
+                         "correlation %.2f", partial_rows, dy, corr)
+            else:
+                # A wet board does not look like its dry reference. The
+                # rock beside it still looks like rock: see REGISTERING ON
+                # THE WALL.
+                by_wall = register_by_wall(image_bytes, cal)
+                if by_wall is None:
+                    raise ValueError(mismatch)
+                dy, wall_rows = by_wall
+                log.info("    the staff does not match its dry reference (correlation %.2f) but %d rows "
+                         "of the wall beside it match theirs: registered on the wall, shift %+.0f px",
+                         corr, wall_rows, dy)
         else:
             log.info("    registered: shift %+.0f px, correlation %.2f", dy, corr)
     cal = shift_calibration(cal, dy)
@@ -1716,8 +1810,7 @@ def _read_staff(image_bytes, cal, frame):
     floor = cal["lowest_mark"] - 1.0
     ceiling = cal["highest_mark"] + 0.5
     px_y, px_detail, px_q, flags = detect_waterline(image_bytes, cal)
-    if px_y is None:
-        raise ValueError(f"pixel waterline unavailable: {px_detail}")
+    first_error = None if px_y is not None else px_detail
 
     # The wall beside the staff: water cannot be where it is visibly dry.
     wall = wall_dry_extent(image_bytes, cal)
@@ -1731,28 +1824,30 @@ def _read_staff(image_bytes, cal, frame):
         top_y = wall["dry_to_y"] - WALL_TOL_FT * ppf
         reach_y = wall["dry_to_y"] + WALL_REACH_FT * ppf
         bottom_y = min(reach_y, wall["faint_to_y"] + WALL_FAINT_FT * ppf)
-        claimed = level_at(cal, px_y)
+        first = "nothing" if px_y is None else f"{level_at(cal, px_y):.2f} ft"
         y3, d3, q3, f3 = detect_waterline(image_bytes, cal, highest=True, min_y=top_y, max_y=bottom_y)
         if y3 is not None:
-            if abs(y3 - px_y) > 1.5:
-                log.info("    staff read %.2f ft, but the wall beside it goes under water between %.2f "
-                         "and %.2f ft — reading the staff there: %.2f ft", claimed,
+            if px_y is None or abs(y3 - px_y) > 1.5:
+                log.info("    staff read %s, but the wall beside it goes under water between %.2f "
+                         "and %.2f ft — reading the staff there: %.2f ft", first,
                          level_at(cal, top_y), level_at(cal, bottom_y), level_at(cal, y3))
-                d3 = f"{d3}; first read {claimed:.2f} ft, which the wall beside the staff rules out"
+                d3 = f"{d3}; first read {first}, which the wall beside the staff rules out"
                 wall_used = "bracket"
             else:
                 wall_used = "agrees"
             px_y, px_q, px_detail, flags = y3, q3, d3, f3
-        elif not (top_y <= px_y <= bottom_y):
-            log.info("    staff read %.2f ft, but the wall beside it goes under water between %.2f and "
+        elif px_y is None or not (top_y <= px_y <= bottom_y):
+            log.info("    staff read %s, but the wall beside it goes under water between %.2f and "
                      "%.2f ft and the staff shows no step there — taking the level from the wall",
-                     claimed, level_at(cal, top_y), level_at(cal, bottom_y))
+                     first, level_at(cal, top_y), level_at(cal, bottom_y))
             px_y = max(wall["faint_to_y"], wall["dry_to_y"] + 1.0)
             px_q = 0.25
             px_detail = (f"no step on the staff where the rock wall beside it goes under water "
-                         f"(first read {claimed:.2f} ft); level taken from the wall — an estimate")
+                         f"(first read {first}); level taken from the wall — an estimate")
             flags = {"reflection": False, "band": False, "under_band": False, "wall": True}
             wall_used = "estimate"
+    if px_y is None:
+        raise ValueError(f"pixel waterline unavailable: {first_error}")
     if wall_used is None and wall is not None and px_y < wall["dry_to_y"] - WALL_TOL_FT * cal["px_per_ft"]:
         claimed = level_at(cal, px_y)
         dry_level = level_at(cal, wall["dry_to_y"])
@@ -1793,15 +1888,26 @@ def _read_staff(image_bytes, cal, frame):
         # and should have matched: glare, or something in the way.
         ref_bottom = cal["ref_rows"][1] * cal["ky"] + dy
         if px_y > ref_bottom + 0.25 * cal["px_per_ft"]:
-            raise ValueError(f"{mismatch}; its top {partial_rows} rows match but the waterline "
-                             f"found at row {px_y:.0f} ({px_level:.2f} ft) is below the "
-                             f"reference rows, so high water does not explain it")
+            # ... or a wet board over them, which the wall can vouch for.
+            by_wall = register_by_wall(image_bytes, base)
+            if by_wall is None or abs(by_wall[0] - dy) > 2.0 * cal["ky"]:
+                raise ValueError(f"{mismatch}; its top {partial_rows} rows match but the waterline "
+                                 f"found at row {px_y:.0f} ({px_level:.2f} ft) is below the "
+                                 f"reference rows, so high water does not explain it")
+            wall_rows = by_wall[1]
+
+    if wall_rows is not None and not flags.get("wall") and (flags.get("band") or px_q < 0.20):
+        # Registered on the wall because the staff does not look like its
+        # reference: that is a wet board when the staff then reads cleanly,
+        # and glare or shadow on it when it does not.
+        raise ValueError(f"{mismatch}; the wall beside the staff matches, but the staff gives "
+                         f"no clear waterline ({px_detail})")
 
     if flags.get("band") or flags.get("wall"):
         conf = "low"
-    elif partial_rows is not None:
+    elif partial_rows is not None or wall_rows is not None:
         # Read, but on a shorter registration than the calibration was
-        # validated with.
+        # validated with, or on the wall's.
         conf = "medium" if px_q >= 0.20 else "low"
     elif px_q >= 0.42 and flags.get("reflection") and (corr is None or corr >= 0.88):
         conf = "high"
@@ -1826,6 +1932,7 @@ def _read_staff(image_bytes, cal, frame):
         "registration_shift": round(dy, 1),
         "registration_corr": round(corr, 3) if corr is not None else None,
         "registration_rows": partial_rows,
+        "registered_on_wall_rows": wall_rows,
         "frame": list(frame),
     }
 
@@ -2561,6 +2668,56 @@ def write_gauge_json(payload):
 # readings in the history at flows within 10%, median within 0.3 ft) is
 # published whatever the baseline says.
 
+# THE STAFF AGAINST THE FLOW, FROM A YEAR OF PHOTOS (added 2026-11-28). The
+# old camera photographed this staff 1,995 times from November 2025 to
+# November 2026, at flows from 394 to 5,240 cfs. Aligned to its calibration
+# frame by the rock around the staff, 339 of them read cleanly; binned by
+# flow their medians are the first thirteen points below, and nine readings
+# in ten fall within 0.18 ft of the line through them. The last five points
+# were read by eye off the numerals in photos from 2026-04-24, 04-03 and the
+# flood of 2026-03-16 to 18, where the reader could not register. At 3,400
+# cfs and up the staff is under water (2026-03-13 and 03-15).
+#
+# It is a line through snowmelt and summer flows. In a rain storm the staff
+# runs below it: Underwood is below Rattlesnake Creek and Husum is not, and
+# on 2026-11-26 to 28 the Truss read 0.1 to 0.4 ft under the line while the
+# river rose. So it is not used to correct a reading, only to refuse one the
+# river cannot have produced at any time of year: more than RATING_BELOW_FT
+# under the line or RATING_ABOVE_FT over it. Above 1,250 cfs the line is
+# five photos, all from a falling river, and the band is a foot wider each
+# way: enough to stop a reading down in the reflection, not enough to hold
+# a real one at the top of a flood. Of the 339 readings it refuses six, every one
+# a misread: the staff's reflection taken for the staff (0.04 ft at 851
+# cfs, 0.26 at 653, 0.53 at 546) or a stain or the painted stripe taken for
+# the water (2.53 ft at 399 cfs, 2.91 at 756, 1.77 at 443). It would have
+# refused the 0.67 ft of 2026-11-28 on its own, with no baseline to compare.
+RATING_CURVE = [
+    (399, 0.96), (443, 1.01), (461, 1.23), (502, 1.39), (546, 1.55), (578, 1.66), (636, 1.85),
+    (703, 1.99), (756, 2.06), (856, 2.33), (944, 2.69), (1045, 2.88), (1140, 3.01),
+    (1320, 3.2), (1460, 3.5), (2530, 4.3), (2780, 4.95), (3060, 5.3),
+]
+RATING_BELOW_FT = float(os.environ.get("RATING_BELOW_FT", "1.0"))
+RATING_ABOVE_FT = float(os.environ.get("RATING_ABOVE_FT", "0.6"))
+RATING_SPARSE_CFS = 1250.0          # above this the line is a handful of photos
+RATING_SPARSE_EXTRA_FT = 1.0
+
+
+def rating_level(cfs):
+    """
+    What the staff has read at this flow at Underwood (see RATING_CURVE), or
+    None outside the flows the archive covers.
+    """
+    if not cfs or cfs < 0.9 * RATING_CURVE[0][0] or cfs > RATING_CURVE[-1][0]:
+        return None
+    if cfs <= RATING_CURVE[0][0]:
+        return RATING_CURVE[0][1]
+    for (q0, l0), (q1, l1) in zip(RATING_CURVE, RATING_CURVE[1:]):
+        if q0 <= cfs <= q1:
+            t = (math.log(cfs) - math.log(q0)) / (math.log(q1) - math.log(q0))
+            return l0 + t * (l1 - l0)
+    return None
+
+
 MAX_RATE_FT_PER_H = float(os.environ.get("MAX_RATE_FT_PER_H", "1.0"))
 RATING_FLOW_BAND = float(os.environ.get("RATING_FLOW_BAND", "0.10"))
 RATING_MIN_READINGS = int(os.environ.get("RATING_MIN_READINGS", "3"))
@@ -2620,23 +2777,39 @@ def baseline_photo_time(previous):
 
 def check_plausibility(level, photo_ts, cfs, previous, history=None):
     """
-    None if this reading may be published. Otherwise a dict: "rule" ("rate"
-    or "flow"), "why" (for the log and the notes), and the numbers behind it.
-    history is a list of history entries or a function returning one; it is
-    only consulted when a rule has been broken.
+    None if this reading may be published. Otherwise a dict: "rule" ("rating",
+    "rate" or "flow"), "why" (for the log and the notes), and the numbers
+    behind it. history is a list of history entries or a function returning
+    one; it is only consulted when a rule has been broken.
     """
+    verdict = None
+    hours = None
+    jump = None
     base_level = previous.get("baseline_level", previous.get("level"))
     base_cfs = previous.get("baseline_cfs", previous.get("usgs_cfs"))
-    if base_level is None or previous.get("reader_version") != READER_VERSION:
-        return None                         # nothing comparable to judge against
-    jump = float(level) - float(base_level)
-    if abs(jump) <= JUMP_FT:
-        return None
+    comparable = base_level is not None and previous.get("reader_version") == READER_VERSION
 
-    verdict = None
-    base_ts = baseline_photo_time(previous)
-    hours = None
-    if base_ts is not None and photo_ts is not None:
+    # Against a year of photos: needs no baseline. See RATING_CURVE.
+    usual_here = rating_level(cfs)
+    if usual_here is not None:
+        extra = RATING_SPARSE_EXTRA_FT if cfs > RATING_SPARSE_CFS else 0.0
+        off = float(level) - usual_here
+        if off < -(RATING_BELOW_FT + extra) or off > RATING_ABOVE_FT + extra:
+            verdict = {"rule": "rating", "expected": round(usual_here, 2),
+                       "why": (f"{level:.1f} ft at {cfs:.0f} cfs, where a year of photos puts the staff "
+                               f"near {usual_here:.1f} ft: {off:+.1f} ft is further than the river strays")}
+
+    if verdict is None:
+        if not comparable:
+            return None                     # nothing comparable to judge against
+        jump = float(level) - float(base_level)
+        if abs(jump) <= JUMP_FT:
+            return None
+    elif comparable:
+        jump = float(level) - float(base_level)
+
+    base_ts = baseline_photo_time(previous) if comparable else None
+    if verdict is None and base_ts is not None and photo_ts is not None:
         hours = max(abs((photo_ts - base_ts).total_seconds()) / 3600.0, 1.0 / 6.0)
         if abs(jump) / hours > MAX_RATE_FT_PER_H:
             verdict = {"rule": "rate",
@@ -2644,7 +2817,7 @@ def check_plausibility(level, photo_ts, cfs, previous, history=None):
                                f"({float(base_level):.1f} ft) {hours:.1f} h earlier: "
                                f"{abs(jump) / hours:.1f} ft an hour, and the river does not move "
                                f"more than {MAX_RATE_FT_PER_H:g}")}
-    if verdict is None and cfs and base_cfs:
+    if verdict is None and comparable and cfs and base_cfs:
         flow_change = cfs / base_cfs - 1.0
         need = JUMP_FLOW_FRACTION
         same_way = (flow_change >= need) if jump > 0 else (flow_change <= -need / (1.0 + need))
@@ -2663,12 +2836,14 @@ def check_plausibility(level, photo_ts, cfs, previous, history=None):
         if len(past) >= RATING_MIN_READINGS:
             usual = statistics.median(past)
             if abs(float(level) - usual) <= RATING_AGREE_FT:
-                log.info("Reading %.1f ft breaks the %s rule against the %.1f ft baseline, but %d "
-                         "earlier readings near %.0f cfs put the staff at %.1f ft — publishing.",
-                         level, verdict["rule"], float(base_level), len(past), cfs, usual)
+                log.info("Reading %.1f ft breaks the %s rule, but %d earlier readings by this reader "
+                         "near %.0f cfs put the staff at %.1f ft — publishing.",
+                         level, verdict["rule"], len(past), cfs, usual)
                 return None
 
-    verdict.update({"level": level, "baseline_level": float(base_level), "jump": round(jump, 2),
+    verdict.update({"level": level,
+                    "baseline_level": float(base_level) if base_level is not None else None,
+                    "jump": round(jump, 2) if jump is not None else None,
                     "hours": round(hours, 2) if hours is not None else None})
     return verdict
 
