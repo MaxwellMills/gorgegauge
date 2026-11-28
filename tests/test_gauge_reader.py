@@ -158,6 +158,29 @@ def raised(name, level, wet=False):
     return out.getvalue()
 
 
+def mirrored(name, level, gain=1.0, wet=False):
+    """
+    The frame with a true mirror for water: everything above `level` ft
+    again below it, upside down, at `gain` of its brightness. Flat water in
+    flat daylight does this (2026-11-28, 8:12 and 9:24), and it is the case
+    the reader was never shown before it met it: the other two kinds of
+    synthetic water here are dark under the surface.
+    """
+    from PIL import ImageOps
+    img, cal = registered(name)
+    if wet:
+        img = wet_board(name)
+    s = int(round(cal["a"] + cal["b"] * level))
+    W, H = img.size
+    flip = ImageOps.flip(img.crop((0, max(0, 2 * s - (H - 20)), W, s)))
+    if gain != 1.0:
+        flip = flip.point(lambda v: int(v * gain))
+    img.paste(flip, (0, s))
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
+
+
 class KnownFrames(unittest.TestCase):
 
     def test_dry_staff(self):
@@ -334,6 +357,44 @@ class Storm(unittest.TestCase):
                     r = g.read_one(raised(name, level, wet=True), TRUSS)
                     self.assertAlmostEqual(r["level"], level, delta=0.25)
                     self.assertNotEqual(r["confidence"], "high")
+
+
+class MirrorWater(unittest.TestCase):
+    """
+    Water that mirrors the staff at full brightness. See mirrored(). What
+    is asserted is what the reader does today; the gaps are written down as
+    expected failures so that closing one shows up here.
+    """
+
+    def test_a_numeral_on_wet_board_and_its_mirror_image(self):
+        for wet in (False, True):
+            for level in (2.0, 2.1, 2.2, 2.3):
+                with self.subTest(level=level, whole_board_wet=wet):
+                    r = g.read_one(mirrored(STORM, level, wet=wet), TRUSS)
+                    self.assertAlmostEqual(r["level"], level, delta=0.12)
+
+    def test_up_the_staff_it_is_never_a_foot_out(self):
+        # 0.3 ft is not good enough, and is where things stand: against a
+        # mirror the reader has the wall and whatever numeral is in reach.
+        for name, wet in ((STORM, False), (STORM, True), (DRY, False)):
+            for level in (2.4, 2.6, 2.8, 3.0, 3.2, 3.4, 3.7, 4.0, 4.3, 4.6, 5.0):
+                with self.subTest(frame=name[16:30], whole_board_wet=wet, level=level):
+                    r = g.read_one(mirrored(name, level, wet=wet), TRUSS)
+                    self.assertAlmostEqual(r["level"], level, delta=0.3)
+
+    def test_a_perfect_mirror_under_a_dry_board_at_low_water_is_refused_not_guessed(self):
+        for level in (1.3, 1.6, 2.0):
+            with self.subTest(level=level):
+                with self.assertRaises(ValueError):
+                    g.read_one(mirrored(DRY, level), TRUSS)
+
+    @unittest.expectedFailure
+    def test_GAP_a_dim_mirror_under_a_dry_board_just_over_two_feet(self):
+        # Reads 0.3 to 0.4 ft low: the board runs into a reflection four
+        # fifths as bright and the reader takes the reflection for board.
+        for level in (2.1, 2.2, 2.3):
+            r = g.read_one(mirrored(DRY, level, gain=0.8), TRUSS)
+            self.assertAlmostEqual(r["level"], level, delta=0.15)
 
 
 class HighWater(unittest.TestCase):
@@ -752,6 +813,53 @@ class WholeRun(unittest.TestCase):
         self.photo("11262026100000", {"level": 4.0, "method": "wall", "confidence": "low", "over_staff": False})
         self.assertEqual(g.main(), "held")
         self.assertEqual(self.page()["level"], 1.1)
+
+    def test_one_odd_photo_does_not_move_a_steady_river(self):
+        # 2026-11-28: three photos in two hours, flow 860 to 843 cfs, read
+        # 2.08, 1.92 and 2.27 by the reader of the day. The page went 2.1,
+        # 1.9, 2.3.
+        self.cfs = 860.0
+        self.photo("11282026071228", 2.08)
+        self.assertEqual(g.main(), "published")
+        self.assertEqual(self.page()["level"], 2.1)
+        self.cfs = 851.0
+        self.photo("11282026081238", 1.92)
+        self.assertEqual(g.main(), "published")
+        self.assertEqual(self.page()["level"], 2.0, "one photo against one: half way, not all the way")
+        self.cfs = 843.0
+        self.photo("11282026092448", 2.27)
+        self.assertEqual(g.main(), "published")
+        self.assertEqual(self.page()["level"], 2.1, "the two odd ones are outvoted by the middle")
+        self.assertEqual(self.page()["newest_image_stamp"], "11282026092448")
+        self.assertEqual(self.page()["images_read"], 3)
+
+    def test_a_moving_river_follows_its_newest_photo(self):
+        self.cfs = 860.0
+        self.photo("11282026071228", 2.1)
+        g.main()
+        self.cfs = 960.0                                   # up 12% in the hour
+        self.photo("11282026081238", 2.5)
+        self.assertEqual(g.main(), "published")
+        self.assertEqual(self.page()["level"], 2.5)
+        self.assertEqual(self.page()["images_read"], 1)
+
+    def test_a_misread_is_held_before_it_can_be_averaged_in(self):
+        self.cfs = 508.0
+        self.photo("11262026092337", 1.06)
+        g.main()
+        self.cfs = 514.0
+        self.photo("11262026105931", 1.92)                 # the wet-band misread of that morning
+        self.assertEqual(g.main(), "held")
+        self.assertEqual(self.page()["level"], 1.1)
+
+    def test_an_old_photo_does_not_steady_anything(self):
+        self.cfs = 860.0
+        self.photo("11282026051228", 2.0)                  # three hours before the next
+        g.main()
+        self.photo("11282026081238", 2.2)
+        g.main()
+        self.assertEqual(self.page()["level"], 2.2)
+        self.assertEqual(self.page()["images_read"], 1)
 
     def test_stale_frames_do_not_vote(self):
         # A late run with a whole day of photos: only the last three hours count.

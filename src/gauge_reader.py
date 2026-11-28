@@ -375,6 +375,50 @@ def select_window(keys, prev_stamp, n):
     return window
 
 
+# ONE PHOTO DOES NOT MOVE A STEADY RIVER (added 2026-11-28). On that morning
+# three photos in two hours, with the flow at Underwood between 860 and 843
+# cfs, read 2.08, 1.92 and 2.27 ft: three different mistakes about a river
+# that had not moved, each published on its own, so the page went 2.1, 1.9,
+# 2.3. Each photo was read alone and each was within the half foot the
+# plausibility gate allows.
+#
+# So when the flow is within STEADY_FLOW of what it was at the last
+# published reading, a new photo that has passed the gate votes together
+# with the photos its camera took in the STEADY_HOURS before it, all read
+# again by the current reader. One odd photo is then outvoted (or, against
+# a single earlier one, halved), and a real move shows as soon as a second
+# photo agrees with the first. When the flow is moving, the newest photo
+# still leads on its own: that is the case select_window's last paragraph
+# is about. The gate still judges the new photos by themselves first, so a
+# gross misread is held, not averaged into something that slips under it.
+STEADY_FLOW = float(os.environ.get("STEADY_FLOW", "0.04"))
+STEADY_HOURS = float(os.environ.get("STEADY_HOURS", "2.5"))
+
+
+def with_earlier_photos(window, keys, previous, cfs, n):
+    """
+    window (newest first) plus the photos the newest photo's camera took in
+    the STEADY_HOURS before it, up to n in all, when the river is steady.
+    Otherwise window as it is.
+    """
+    prev_cfs = previous.get("usgs_cfs")
+    if not window or not cfs or not prev_cfs or abs(cfs / float(prev_cfs) - 1.0) > STEADY_FLOW:
+        return window
+    newest_key, newest_ts = window[0]
+    cam = camera_id(newest_key)
+    have = {k for k, _ in window}
+    since = newest_ts - timedelta(hours=STEADY_HOURS)
+    dated = [(k, parse_timestamp(k)) for k in keys if camera_id(k) == cam]
+    earlier = [(k, t) for k, t in dedupe_exposures([(k, t) for k, t in dated if t])
+               if k not in have and since <= t < newest_ts]
+    room = max(0, n - len(window))
+    if not earlier or not room:
+        return window
+    log.info("Flow is steady (%.0f cfs, %.0f at the last reading): reading %d earlier photo(s) from the "
+             "last %g h along with the new one(s).", cfs, float(prev_cfs), min(room, len(earlier)), STEADY_HOURS)
+    return sorted(window + earlier[:room], key=lambda x: x[1], reverse=True)
+
+
 def fetch_image_bytes(key):
     url = f"{PUBLIC_IMAGE_BASE}/{quote(key)}"
     resp = requests.get(url, timeout=30)
@@ -3158,6 +3202,19 @@ def main():
         log.warning("Not publishing: %s. Leaving the reading in %s unchanged; these photos "
                     "will be read again next run against the flow then.", doubt["why"], OUTPUT_KEY)
         return "held" if flag_unread(previous, window, doubt["why"], held=doubt) else None
+
+    # The new photos have been read and believed. On a steady river they
+    # do not move the page on their own: see ONE PHOTO DOES NOT MOVE A
+    # STEADY RIVER.
+    wider = window if doubt else with_earlier_photos(window, keys, previous, cfs, IMAGE_COUNT)
+    if len(wider) > len(window):        # (a reading forced out past the gate goes out as it is)
+        alone = result["level"]
+        try:
+            result = read_consensus(wider)
+            log.info("The new photo(s) alone read %.2f ft; with the %d before, %.2f ft.",
+                     alone, len(wider) - len(window), result["level"])
+        except RuntimeError:
+            pass                        # cannot happen: the new photos were just read
 
     # The page's trend arrow is this reading against "previous_level". With a
     # run per new photo, the previous run is usually an hour ago and would

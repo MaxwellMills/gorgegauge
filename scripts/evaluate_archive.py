@@ -16,7 +16,10 @@ This is how the reader gets better. Each run:
   * compares each reading with what a year of photos says the staff reads
     at that flow (gauge_reader.RATING_CURVE);
   * prints how many photos were read, how far the readings sit from the
-    line, and the photos furthest from it, with links.
+    line, and the photos furthest from it, with links;
+  * lists every pair of photos taken close together on a steady flow whose
+    readings disagree. The river did not move, so one of them is wrong, and
+    nobody has to know the true level to see it.
 
 The photos at the top of that list are the ones to look at: either the
 reader is wrong there (fix it, and add the photo to tests/test_gauge_reader.py
@@ -44,6 +47,7 @@ import requests                       # noqa: E402
 from src import gauge_reader as g     # noqa: E402
 
 CACHE = os.path.join(ROOT, ".archive_eval.json")
+STEADY_FT = 0.12            # two readings of a steady river further apart than this: one is wrong
 USGS = "https://nwis.waterservices.usgs.gov/nwis/iv/"
 
 
@@ -169,6 +173,35 @@ def main():
     for off, taken, cam, key, c, cfs, usual in sorted(rows, key=lambda r: -abs(r[0]))[:args.worst]:
         print(f"  {taken:%Y-%m-%d %H:%M}  read {c['level']:.2f} ft ({c['confidence']}, {c['method']})  "
               f"{cfs:.0f} cfs, line {usual:.2f}  {off:+.2f}\n      {g.image_url_for_key(key)}")
+
+    # The river did not move and the reader did. This needs nobody to know
+    # the true level: two photos from one camera within STEADY_HOURS of each
+    # other, the flow within STEADY_FLOW, and readings more than STEADY_FT
+    # apart. One of the two is wrong. On 2026-11-28 that was 2.08, 1.92 and
+    # 2.27 ft from three photos of a river at 2.2, and nothing was counting.
+    by_cam = {}
+    for taken, cam, key in keys:
+        c = cache["photos"][os.path.basename(key)]
+        if c.get("level") is not None:
+            by_cam.setdefault(cam, []).append((taken, key, c, flow_at(series, taken)))
+    pairs = 0
+    jumps = []
+    for cam, seq in by_cam.items():
+        for (t0, k0, c0, q0), (t1, k1, c1, q1) in zip(seq, seq[1:]):
+            if not q0 or not q1 or (t1 - t0) > timedelta(hours=g.STEADY_HOURS):
+                continue
+            if abs(q1 / q0 - 1.0) > g.STEADY_FLOW:
+                continue
+            pairs += 1
+            if abs(c1["level"] - c0["level"]) > STEADY_FT:
+                jumps.append((abs(c1["level"] - c0["level"]), t0, k0, c0, t1, k1, c1, q0, q1))
+    print(f"\nSteady river, unsteady reader: {len(jumps)} of {pairs} pairs of photos taken within "
+          f"{g.STEADY_HOURS:g} h on a flow that held within {g.STEADY_FLOW:.0%} read more than "
+          f"{STEADY_FT} ft apart.")
+    for d, t0, k0, c0, t1, k1, c1, q0, q1 in sorted(jumps, key=lambda j: -j[0])[:args.worst]:
+        print(f"  {t0:%Y-%m-%d %H:%M} {c0['level']:.2f} ft ({c0['confidence']})  ->  {t1:%H:%M} "
+              f"{c1['level']:.2f} ft ({c1['confidence']})   {q0:.0f} -> {q1:.0f} cfs\n"
+              f"      {g.image_url_for_key(k0)}\n      {g.image_url_for_key(k1)}")
 
 
 if __name__ == "__main__":
