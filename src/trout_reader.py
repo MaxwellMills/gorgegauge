@@ -148,9 +148,36 @@ def _med(v):
 #   end    the strip stops for good
 #   step   the strip drops sharply and stays dim (a faint reflection goes on)
 #   dip    a narrow dark gap with brightness again below (a mirror image)
+#   tint   the strip stops being white and goes dim (daylight only, and
+#          only above the stained foot of the board)
 #
 # and which one is believed is decided in pick(), with the last trusted
 # reading in hand.
+#
+# TINT (added 2026-11-28, from the first photo to arrive after this went
+# live). At 09:44 the creek was at 2.3 ft and the reader said 1.9: under the
+# surface the strip carried on for ten rows as foam and reflection, bright
+# enough that nothing "ended". What does change at the surface is colour.
+# The board is white paint, the same in red, green and blue to within a
+# few counts; its reflection and the foam over it take the colour of the
+# water. So by day the first rows where the strip's colour moves well clear
+# of the board's own (more than its scatter over the 27 rows above) are the
+# surface: 2.4 ft that morning, and 2.2 and 1.7 ft on the two March photos
+# (03-17, 03-10) where the end of a long reflection read 0.9 and 0.7.
+#
+# Colour alone is not enough. Sun and shade falling across the dry board
+# change its colour too (and did, at 5 to 7 ft, in a dozen summer photos
+# and two of the March flood). There the board stays as bright as it was;
+# at the water it goes dim and ragged, 10 to 17 of the next 20 rows against
+# none. So the change of colour has to come with that.
+#
+# The bottom two feet of the board are stained and tinted themselves, and
+# the top of the stain (anywhere from 1.0 to 1.8 ft as the light changes)
+# passes both tests on a creek at 0.1 ft: it did in 100 of the 446 daytime
+# photos. Below STAIN_TOP_FT the cue cannot tell stain from water and is
+# not used; there the night frames carry the reading as before.
+
+STAIN_TOP_FT = float(os.environ.get("TROUT_STAIN_TOP_FT", "1.9"))
 
 def _ridge(rows, W):
     """Per window row, strip-minus-flanks at every column (5 px against 5 px each side)."""
@@ -371,6 +398,25 @@ def read_frame(image_bytes):
     cands += [d[:3] for d in dips]
     if end is not None:
         cands.append(("end", end, 0.0))
+    if not out["ir"]:
+        rgb = img.load()
+        tint = {}
+        for yy in range(int(top) + 5, min(last + 8, y_hi - 1)):
+            xi = int(a + b * yy + 0.5)
+            m = [(rgb[xi - 1, yy][i] + rgb[xi, yy][i] + rgb[xi + 1, yy][i]) / 3.0 for i in range(3)]
+            tint[yy] = max(m) - min(m)
+        for yy in range(start + 20, min(last + 1, y_hi - 8)):
+            above = [tint[v] for v in range(yy - 30, yy - 3) if v in tint]
+            base = _med(above)
+            scatter = _med([abs(v - base) for v in above])
+            bar = base + max(20.0, 4.0 * scatter)
+            if tint[yy] > bar and sum(1 for v in range(yy, yy + 6) if tint.get(v, 0) > bar) >= 5:
+                bright = _med([Cs[v] for v in range(yy - 22, yy - 2) if v in Cs])
+                dim = sum(1 for v in range(yy + 2, yy + 22) if Cs.get(v, 0.0) < 0.8 * bright)
+                if dim >= 8:
+                    if level_of(yy - 0.5 - top) >= STAIN_TOP_FT:
+                        cands.append(("tint", yy - 0.5, (tint[yy] - base) / 100.0))
+                    break
     cands = sorted(((k, yv - top, round(s, 2)) for k, yv, s in cands), key=lambda c: c[1])
     first_break = cands[0][1] if cands else None
     mirrored = any(c[1] > BOARD_LEN + 4 for c in cands)
@@ -405,7 +451,8 @@ def pick(frame, expect_len=None):
     (px of staff showing, how) or (None, why).
 
       "agrees"   a candidate within AGREE_FT of the last trusted reading
-      "clean"    the strip simply stops (or steps down) and nothing says mirror
+      "clean"    the strip stops being white, steps down, or simply stops with
+                 nothing to say mirror
       "no rise"  no surface found, but the strip runs unbroken to at least
                  where the water last was: the water has not come up
 
@@ -418,16 +465,12 @@ def pick(frame, expect_len=None):
         near = min(cands, key=lambda c: abs(c[1] - expect_len))
         if abs(near[1] - expect_len) <= tol:
             return near[1], "agrees"
-    if not frame.get("mirrored"):
-        for kind in ("step", "end"):
-            for c in cands:
-                if c[0] == kind:
-                    return c[1], "clean"
-    else:
-        # The reflection gives itself away by outrunning the board; a step
-        # above it is still a surface.
+    # Where the white stops is the surface if anything is; then a step; the
+    # end of the strip only when nothing says mirror (a reflection gives
+    # itself away by outrunning the board).
+    for kind in ("tint", "step") if frame.get("mirrored") else ("tint", "step", "end"):
         for c in cands:
-            if c[0] == "step":
+            if c[0] == kind:
                 return c[1], "clean"
     fb = frame.get("first_break")
     if expect_len is not None and (fb is None or fb >= expect_len - tol):

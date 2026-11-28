@@ -49,6 +49,9 @@ SHADE = f"{CAM}-100-4-08222026160307-V-SYFW00727.jpg"      # 2026-08-22 16:03, s
 LEAF = f"{CAM}-100-3-10232026104538-C-SYFW01052.jpg"       # 2026-10-23 10:45, a yellow leaf on the staff at 1.9 ft
 NIGHT_MISREAD = f"{CAM}-100-4-03202026234637-SYFW00109.jpg"  # 2026-03-20 23:46, reads the foot on a creek at 1.3 ft
 FOG_NIGHT = f"{CAM}-65-3-11272026044459-C-SYFW01194.jpg"   # 2026-11-27 04:44, fog: no staff at all
+RECEDING = f"{CAM}-63-4-11282026094436-OD-SYFW01203.jpg"   # 2026-11-28 09:44, foam under the surface; Max: "2.36 seems about right"
+LONG_MIRROR = f"{CAM}-100-4-03172026104342-W1000096.JPG"   # 2026-03-17 10:43, reflection down to 0.9 ft on a creek at 2.2
+DAPPLED = f"{CAM}-100-3-08132026142830-V-SYFW00695.jpg"    # 2026-08-13 14:28, sun and shade across the dry board
 
 CACHE = os.path.join(tempfile.gettempdir(), "gorgegauge-test-frames")
 _frames = {}
@@ -148,6 +151,32 @@ class KnownFrames(unittest.TestCase):
         length, how = t.pick(f, t.length_of(0.75))                  # the night before read 0.78
         self.assertEqual(how, "agrees")
         self.assertAlmostEqual(t.level_of(length), 0.7, delta=0.15)
+
+    def test_where_the_white_stops_is_the_surface(self):
+        """
+        The first photo after going live. Foam and reflection carry the
+        strip on to 1.9 ft, which was read, and held as a fall too fast to
+        be true. The board stops being white at 2.4.
+        """
+        f = frame(RECEDING)
+        at = {c[0]: t.level_of(c[1]) for c in f["cands"]}
+        self.assertAlmostEqual(at["tint"], 2.36, delta=0.1)
+        self.assertLess(at["end"], 2.0)
+        self.assertAlmostEqual(clean_level(RECEDING), 2.36, delta=0.1)
+        trusted = {"level": 2.58, "length": t.length_of(2.58), "taken": taken(STORM_NIGHT)}
+        v = t.judge(f, taken(RECEDING), trusted, rain(0.0))
+        self.assertEqual((v["outcome"], v["how"]), ("read", "agrees"))
+
+    def test_a_long_reflection_is_not_read_to_its_end(self):
+        """Calm green water mirrors the staff to 0.9 ft; the nights either side read 2.4 and 2.1."""
+        at = {c[0]: t.level_of(c[1]) for c in frame(LONG_MIRROR)["cands"]}
+        self.assertLess(at["end"], 1.0)
+        self.assertAlmostEqual(clean_level(LONG_MIRROR), 2.2, delta=0.2)
+
+    def test_light_on_the_dry_board_is_not_the_surface(self):
+        """Colour changes with sun and shade too, but the board stays bright; and the stained foot is left alone."""
+        for name in (FLOOD, DAPPLED, SHADE, LEAF, MIRROR, STORM_AM):
+            self.assertFalse([c for c in frame(name)["cands"] if c[0] == "tint"], name)
 
     def test_a_leaf_on_the_staff_is_held(self):
         """10-23: the strip stops at a leaf, 1.9 ft on a creek at 0.1. Underwood was up 4%."""
