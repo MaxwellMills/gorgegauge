@@ -1852,6 +1852,99 @@ def detect_waterline(image_bytes, cal, debug=None, min_y=None, max_y=None, highe
     return frame_y, detail, quality, {"reflection": reflection, "band": band, "under_band": under_band}
 
 
+# A NUMERAL AND ITS REFLECTION (added 2026-11-28, after Max: "why did you go
+# back down to 1.9, it's still 2.1"). With the board wet, a numeral is the
+# only bright thing on it. In flat daylight the water at its foot mirrors it
+# at full brightness, and the paint runs straight into its own reflection
+# with no dark line between: at 8:12 and 9:24 that morning the foot of the
+# "2" was under water, as it had been at 7:12, and the bright run down the
+# column was the top two thirds of the "2" and then the same again upside
+# down. The reader measured to the bottom of the run and said 1.92 ft; the
+# river was at 2.1 and had not moved.
+#
+# A numeral is NUMERAL_TALL_FT tall and stands on its foot mark, so a bright
+# run that starts where a numeral starts and goes on past its foot is
+# numeral plus mirror image, and the surface is the middle of the run. The
+# six photos of the day before, with the whole "2" showing, all have three
+# or more dark rows under its foot before any reflection begins, and their
+# runs are exactly a numeral long. Only looked for where the wall has
+# bracketed the surface, and only on wet board, where a numeral stands out.
+NUMERAL_TALL_FT = 0.47
+NUMERAL_TOP_FT = 0.45           # its top edge above its foot mark (the "2": 2.45 ft on six frames)
+MIRROR_PAST_FT = 0.07           # the run must pass the foot mark by this much
+MIRROR_CONTRAST = float(os.environ.get("MIRROR_CONTRAST", "30"))   # numeral over wet board, grey levels
+MIRROR_WET = 0.35               # board above the numeral no whiter than this, as a fraction of the range
+MIRROR_BRIGHT = 0.70            # a row of the run is at least this far from board to numeral
+
+
+def numeral_and_reflection(image_bytes, cal, min_y, max_y):
+    """
+    A numeral on wet board running into its own reflection, with the middle
+    of the run (the surface) between frame rows min_y and max_y. cal must be
+    registered. Returns {"y" (frame row of the surface), "foot" (the
+    numeral), "rows" (length of the run)} or None.
+    """
+    from io import BytesIO
+    from PIL import Image
+
+    if not cal or not cal.get("staff_x") or cal.get("staff_top_y") is None:
+        return None
+    img = Image.open(BytesIO(image_bytes)).convert("RGB")
+    W, H = img.size
+    x0, x1 = cal["staff_x"]
+    p = img.load()
+    y_top = max(0, cal["staff_top_y"])
+    y_bot = min(H, cal["scan_bottom_y"] or H)
+
+    def white(y):
+        return sum(_whiteness(p[x, y]) for x in range(x0, x1)) / float(x1 - x0)
+
+    prof = {y: white(y) for y in range(y_top, y_bot)}
+    if len(prof) < 30:
+        return None
+    _, water_ref, rng = _refs(_smooth3([prof[y] for y in range(y_top, y_bot)]))
+    if rng < 40:
+        return None
+    ppf = cal["px_per_ft"]
+    tall = max(4, int(round(NUMERAL_TALL_FT * ppf)))
+    past = max(2, int(round(MIRROR_PAST_FT * ppf)))
+    for foot in range(int(cal["lowest_mark"]), int(cal["highest_mark"]) + 1):
+        yn = int(round(cal["a"] + cal["b"] * foot))             # the numeral's last row
+        board_rows = range(yn - 2 * tall + 1, yn - tall - 1)    # between it and the numeral above
+        upper = range(yn - tall + 1, yn - tall // 2 + 1)        # its upper half
+        if board_rows[0] not in prof or yn + 2 * tall + 4 not in prof:
+            continue
+        board = statistics.median(prof[y] for y in board_rows)
+        bright = sum(sorted((prof[y] for y in upper), reverse=True)[:3]) / 3.0
+        if board > water_ref + MIRROR_WET * rng or bright - board < MIRROR_CONTRAST:
+            continue                                            # dry board, or no numeral showing
+        # As bright as the numeral, not merely brighter than the board:
+        # ripples further down are that, for as far as the column goes.
+        thr = board + MIRROR_BRIGHT * (bright - board)
+        start = next((y for y in range(yn - tall - 1, yn - tall + 4) if prof[y] >= thr), None)
+        if start is None:
+            continue
+        last, miss = start, 0
+        for y in range(start + 1, start + 2 * tall + 5):
+            if prof[y] >= thr:
+                last, miss = y, 0
+            else:
+                miss += 1
+                if miss >= 3:           # a numeral's own thin strokes dim two rows, never three
+                    break
+        run = last - start + 1
+        if run < tall + past or run > 2 * tall + 3:
+            continue                    # the numeral alone, or something that is not a mirror image
+        # Measured down from the numeral's own top edge, which is the ruler
+        # here: half the run below it. (The registration can be a row out,
+        # as it was at 9:24, and the numeral is not.) Never below the foot.
+        level = max(foot + NUMERAL_TOP_FT - (run / 2.0 + 0.5) / ppf, foot - 0.5 / ppf)
+        surface = cal["a"] + cal["b"] * level
+        if min_y <= surface <= max_y:
+            return {"y": surface, "foot": foot, "rows": run}
+    return None
+
+
 def _read_staff(image_bytes, cal, frame):
     """
     The staff's column: registration, waterline, the wall as a check on it.
@@ -1904,8 +1997,19 @@ def _read_staff(image_bytes, cal, frame):
         reach_y = wall["dry_to_y"] + WALL_REACH_FT * ppf
         bottom_y = min(reach_y, wall["faint_to_y"] + WALL_FAINT_FT * ppf)
         first = "nothing" if px_y is None else f"{level_at(cal, px_y):.2f} ft"
+        mirror = numeral_and_reflection(image_bytes, cal, top_y, bottom_y)
         y3, d3, q3, f3 = detect_waterline(image_bytes, cal, highest=True, min_y=top_y, max_y=bottom_y)
-        if y3 is not None:
+        if mirror is not None:
+            log.info("    the %d ft numeral runs %d rows into its own reflection: the surface is the "
+                     "middle of the run, %.2f ft (the staff's own steps said %s)", mirror["foot"],
+                     mirror["rows"], level_at(cal, mirror["y"]),
+                     "nothing" if y3 is None else f"{level_at(cal, y3):.2f} ft")
+            px_y, px_q = mirror["y"], 0.30
+            px_detail = (f"the {mirror['foot']} ft numeral and its reflection make one bright run of "
+                         f"{mirror['rows']} rows on the wet board; the surface is the middle of it")
+            flags = {"reflection": True, "band": False, "under_band": False, "mirror": True}
+            wall_used = "bracket"
+        elif y3 is not None:
             if px_y is None or abs(y3 - px_y) > 1.5:
                 log.info("    staff read %s, but the wall beside it goes under water between %.2f "
                          "and %.2f ft — reading the staff there: %.2f ft", first,

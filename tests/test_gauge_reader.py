@@ -210,7 +210,9 @@ READ_BY_EYE = [
     (f"{TRUSS}-77-3-11272026134421-V-SYFW00341.jpg", 1.95, 0.10, "foot of the 2, bright brown water under it"),
     (STORM, 1.95, 0.10, "foot of the 2"),
     (NIGHT, 2.12, 0.12, "infrared; the foot of the 2 under water, the rest of it showing"),
-    (f"{TRUSS}-76-4-11282026081238-OD-SYFW00347.jpg", 1.98, 0.10, "an hour on and falling: the whole 2 showing again"),
+    (f"{TRUSS}-76-4-11282026081238-OD-SYFW00347.jpg", 2.12, 0.08,
+     "daylight: the foot of the 2 still under water, its reflection as bright as the paint (read 1.92)"),
+    (f"{TRUSS}-76-4-11282026092448-C-SYFW00348.jpg", 2.12, 0.08, "the same an hour later, calmer water (read 2.27 off the wall)"),
     (DRY, 0.98, 0.05, "dry board, flat water"),
     (GLARE, 0.98, 0.08, "the same day, sun on the staff"),
     (WET, 1.10, 0.08, "wet band from the 2 down; published as 1.9 on 2026-11-26"),
@@ -295,6 +297,19 @@ class Storm(unittest.TestCase):
             with self.subTest(level=level):
                 r = g.read_one(raised(NIGHT, level), TRUSS)
                 self.assertAlmostEqual(r["level"], level, delta=0.25)
+
+    def test_three_photos_of_a_river_that_did_not_move_read_the_same(self):
+        # 7:12 (infrared), 8:12 and 9:24 on 2026-11-28, flow at Underwood 860
+        # to 851 cfs. The page went 2.1, 1.9 and would have gone 2.3.
+        names = (NIGHT, f"{TRUSS}-76-4-11282026081238-OD-SYFW00347.jpg", f"{TRUSS}-76-4-11282026092448-C-SYFW00348.jpg")
+        levels = [g.read_one(frame(n), TRUSS)["level"] for n in names]
+        self.assertLess(max(levels) - min(levels), 0.1, levels)
+
+    def test_a_whole_numeral_over_dark_water_is_not_taken_for_a_mirror_image(self):
+        for name, level, tol, shows in READ_BY_EYE[:6]:          # the six of 2026-11-27, water at the foot of the 2
+            with self.subTest(photo=name[16:]):
+                img, cal = registered(name)
+                self.assertIsNone(g.numeral_and_reflection(frame(name), cal, 0, 9999))
 
     def test_a_board_wet_from_top_to_bottom_is_still_read(self):
         # Went unread from 2 to 3.4 ft: "does not match the calibrated view".
