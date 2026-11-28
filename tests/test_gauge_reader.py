@@ -48,6 +48,8 @@ DRY = f"{TRUSS}-94-4-11252026155848-V-SYFW00294.jpg"     # 2026-11-25 15:58, dry
 FOG = f"{TRUSS}-91-3-11262026092337-C-SYFW00297.jpg"     # 2026-11-26 09:23, fog, wet staff
 WET = f"{TRUSS}-88-4-11262026105931-OD-SYFW00312.jpg"    # 2026-11-26 10:59, the 1.9 ft misread
 GLARE = f"{TRUSS}-99-4-11252026092439-C-SYFW00283.jpg"   # 2026-11-25 09:24, sun on the wall
+STORM = f"{TRUSS}-77-3-11272026152204-V-SYFW00343.jpg"   # 2026-11-27 15:22, brown water at the foot of the "2"
+NIGHT = f"{TRUSS}-76-4-11282026071228-OD-SYFW00346.jpg"  # 2026-11-28 07:12, infrared, a third of the "2" covered
 
 CACHE = os.path.join(tempfile.gettempdir(), "gorgegauge-test-frames")
 
@@ -137,6 +139,40 @@ class KnownFrames(unittest.TestCase):
             g.read_one(frame(DRY), "000000000000000")
 
 
+class Storm(unittest.TestCase):
+    """
+    The first storm, 2026-11-27/28: brown water, the board wet to under the
+    "3", the staff's reflection starting right at the surface.
+    """
+
+    def test_water_at_the_foot_of_the_2(self):
+        r = g.read_one(frame(STORM), TRUSS)
+        self.assertAlmostEqual(r["level"], 1.95, delta=0.08)
+
+    def test_infrared_frame_with_the_2_part_covered(self):
+        # Read 0.67 ft (a ripple in the staff's reflection) and was held by
+        # the gate, leaving the page a day old at 1.9 while Max read 2.25 off
+        # the photo. The foot of the "2" is under water and the rest is not.
+        r = g.read_one(frame(NIGHT), TRUSS)
+        self.assertGreater(r["level"], 2.0, "read below the foot of the 2, which is under water")
+        self.assertLess(r["level"], 2.3)
+        self.assertNotEqual(r["confidence"], "low")
+
+    def test_brown_water_is_followed_up_the_wet_staff(self):
+        # The same afternoon with the river higher. Used to come out a foot
+        # low from 3 ft up: the lower edge of a numeral's reflection.
+        for level in (2.2, 3.0, 3.4, 3.8, 4.5):
+            with self.subTest(level=level):
+                r = g.read_one(raised(STORM, level), TRUSS)
+                self.assertAlmostEqual(r["level"], level, delta=0.2)
+
+    def test_and_in_infrared(self):
+        for level in (2.5, 3.0, 3.6, 4.5):
+            with self.subTest(level=level):
+                r = g.read_one(raised(NIGHT, level), TRUSS)
+                self.assertAlmostEqual(r["level"], level, delta=0.25)
+
+
 class HighWater(unittest.TestCase):
 
     def test_follows_the_water_up_the_staff(self):
@@ -171,8 +207,10 @@ class OverTheStaff(unittest.TestCase):
             for kind, image in (("muddy", flooded(DRY, level)), ("raised", raised(DRY, level))):
                 with self.subTest(level=level, water=kind):
                     r = g.read_one(image, TRUSS)
-                    self.assertEqual(r["method"], "wall")
                     self.assertAlmostEqual(r["level"], level, delta=0.2)
+                    if level <= 6.0 and r["method"] == "pixels":
+                        continue        # the last of the board, read between the wall's two bounds
+                    self.assertEqual(r["method"], "wall")
                     self.assertEqual(r["confidence"], "low", "a wall estimate must never pass for a staff reading")
                     self.assertEqual(r["over_staff"], level >= 7.0)
 

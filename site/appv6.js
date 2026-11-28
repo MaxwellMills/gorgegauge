@@ -186,26 +186,25 @@ async function loadGauge() {
         // is further from the last reading than the river moves in that
         // time, or the flow gauge downstream did not move with it. It is
         // read again every run and published once the flow agrees.
-        text += " · a newer photo (" + d.unread.photo_time + ") read "
-          + parseFloat(d.unread.held_level).toFixed(1)
-          + " ft, which the river's flow does not back up yet, so it is not shown — check the photos below";
+        text += " · " + d.unread.photo_time + " photo skipped (read "
+          + parseFloat(d.unread.held_level).toFixed(1) + " ft, looks off)";
         readAt.style.color = "#f97316";
       } else if (d.unread && d.unread.photo_time) {
         // The reader found a newer photo and could not read a level from it
         // (staff under water, glare, fog on the lens). The number above is
         // older than the newest photo in the gallery; say so.
-        text += " · a newer photo (" + d.unread.photo_time + ") could not be read — check the photos below";
+        text += " · " + d.unread.photo_time + " photo unreadable";
         readAt.style.color = "#f97316";
       } else if (d.estimate_note) {
         // The staff could not be read (high water, or the river over the
         // top of it) and the number comes from the rock wall instead.
         text += " · " + d.estimate_note;
         readAt.style.color = "#f97316";
-      } else if (d.confidence === "low" && d.notes && /wet band/i.test(d.notes)) {
+      } else if (d.confidence === "low" && d.notes && /wet band|estimate/i.test(d.notes)) {
         // The reader's own cross-check (staff moved, river flow did not)
         // doubts this number. The notes line says so on wide screens only;
         // phones hide it, so it goes here too.
-        text += " · may be reading a wet band on the staff, not the water — check the photos";
+        text += " · rough read";
         readAt.style.color = "#f97316";
       } else if (ageH != null && isFinite(ageH) && ageH > 36) {
         text += " · no new photos since";
@@ -229,7 +228,7 @@ async function loadGauge() {
         );
       }
       if (d.notes && /wet band/i.test(d.notes)) {
-        parts.push("A wet band on the staff may be reading as the waterline.");
+        parts.push("Staff is wet, so this is a rough read.");
       }
       notesEl.textContent = parts.join(" ");
       notesEl.title = parts.join(" ");
