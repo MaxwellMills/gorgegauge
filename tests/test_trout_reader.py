@@ -253,6 +253,95 @@ class Gate(unittest.TestCase):
         v = t.judge(made(t.length_of(0.2), ir=True), NIGHT + timedelta(days=5), self.trusted(2.0), rain(0.0))
         self.assertEqual(v["outcome"], "read")
 
+    def test_a_dip_has_to_agree_more_closely_than_the_end_of_the_strip(self):
+        """
+        A quarter of a foot under the last reading. Where the strip ends is
+        believed; a dip there is more often a stain or a shadow, and only
+        says the water has not come up. (2026-11-09 to 18: dips let in at
+        0.35 ft published 0.25 to 0.45 ft low.)
+        """
+        end = t.judge(made(t.length_of(0.75)), DAY, self.trusted(1.0), rain(0.0))
+        self.assertEqual((end["outcome"], end["how"]), ("read", "agrees"))
+        dip = t.judge(made(t.length_of(0.75), kind="dip"), DAY, self.trusted(1.0), rain(0.0))
+        self.assertEqual(dip["outcome"], "same")
+        close = t.judge(made(t.length_of(0.9), kind="dip"), DAY, self.trusted(1.0), rain(0.0))
+        self.assertEqual((close["outcome"], close["how"]), ("read", "agrees"))
+
+    def test_the_flow_is_the_flow_when_the_photo_was_taken(self):
+        series = [(datetime(2026, 11, 27, h), 700.0 + 10 * h) for h in range(24)]
+        self.assertEqual(t.flow_at(series, datetime(2026, 11, 27, 10, 45)), 810.0)
+        self.assertIsNone(t.flow_at(series, datetime(2026, 11, 29, 10, 45)))      # the record stops a day short
+        self.assertIsNone(t.flow_at([], DAY))
+
+
+class DaylightStart(unittest.TestCase):
+    """
+    No baseline and no photo in the dark to get one from, as from 2026-05-08
+    to 07-11. A mark that keeps its place from day to day and hour to hour
+    is the water; shadows, the stained foot in afternoon shade and boats do
+    not.
+    """
+
+    def seen(self, *shots):
+        return [(when, [(kind, t.length_of(level), 0.5)]) for when, kind, level in shots]
+
+    def test_the_same_mark_on_two_days_at_different_hours(self):
+        before = self.seen((datetime(2026, 5, 27, 10, 59), "dip", 0.33), (datetime(2026, 5, 28, 10, 59), "dip", 0.33))
+        v = t.judge(made(t.length_of(0.32), kind="dip"), datetime(2026, 5, 28, 13, 19), None, rain(0.0), before)
+        self.assertEqual((v["outcome"], v["how"], v["confidence"]), ("read", "daylight", "low"))
+        self.assertAlmostEqual(v["level"], 0.32, delta=0.01)
+
+    def test_two_photos_are_not_enough(self):
+        before = self.seen((datetime(2026, 5, 27, 10, 59), "dip", 0.33))
+        v = t.judge(made(t.length_of(0.32), kind="dip"), datetime(2026, 5, 28, 13, 19), None, rain(0.0), before)
+        self.assertEqual(v["outcome"], "unreadable")
+
+    def test_the_same_hour_every_afternoon_is_the_shade_not_the_water(self):
+        """The stained foot of the board goes dark at three o'clock and reads 1.15 ft on a creek at 0.3."""
+        before = self.seen((datetime(2026, 6, 19, 15, 1), "step", 1.15), (datetime(2026, 6, 20, 15, 2), "step", 1.16))
+        v = t.judge(made(t.length_of(1.15), kind="step"), datetime(2026, 6, 21, 15, 30), None, rain(0.0), before)
+        self.assertNotEqual(v.get("how"), "daylight")
+
+    def test_of_two_marks_that_keep_their_place_the_lower_is_the_water(self):
+        both = [("step", t.length_of(1.15), 0.5), ("end", t.length_of(0.29), 0.0)]
+        before = [(datetime(2026, 6, 19, 10, 48), both), (datetime(2026, 6, 19, 15, 1), both)]
+        f = made(t.length_of(0.29), cands=both, first_break=t.length_of(1.15))
+        v = t.judge(f, datetime(2026, 6, 20, 15, 2), None, rain(0.0), before)
+        self.assertEqual(v["how"], "daylight")
+        self.assertAlmostEqual(v["level"], 0.29, delta=0.01)
+
+    def test_photos_from_last_week_do_not_count(self):
+        before = self.seen((datetime(2026, 5, 20, 10, 59), "dip", 0.33), (datetime(2026, 5, 21, 13, 0), "dip", 0.33))
+        v = t.judge(made(t.length_of(0.32), kind="dip"), datetime(2026, 5, 28, 10, 59), None, rain(0.0), before)
+        self.assertEqual(v["outcome"], "unreadable")
+
+    def test_a_baseline_is_argued_with_as_before(self):
+        """With a reading to stand on, three matching dips a foot above it are still not a rise."""
+        before = self.seen((datetime(2026, 11, 19, 10, 45), "dip", 1.5), (datetime(2026, 11, 19, 14, 0), "dip", 1.5))
+        trusted = {"level": 0.5, "length": t.length_of(0.5), "taken": NIGHT}
+        v = t.judge(made(t.length_of(1.5), kind="dip"), DAY, trusted, rain(0.0), before)
+        self.assertNotEqual(v["outcome"], "read")
+
+    def test_a_boat_in_front_does_not_start_it(self):
+        before = self.seen((datetime(2026, 5, 27, 10, 59), "end", 1.4), (datetime(2026, 5, 28, 10, 59), "end", 1.4))
+        v = t.judge(made(t.length_of(1.4), blocked=True), datetime(2026, 5, 28, 13, 19), None, rain(0.0), before)
+        self.assertEqual(v["outcome"], "unreadable")
+
+    def test_three_mornings_of_may(self):
+        """The real photos of 2026-05-27 and 28, ten days into the stretch with no night frame: 0.3 ft."""
+        names = (f"{CAM}-100-4-05272026105955-SYFW00301.jpg", f"{CAM}-100-4-05282026105918-SYFW00303.jpg",
+                 f"{CAM}-100-4-05282026131923-V-SYFW00304.jpg")
+        shots = [(n, taken(n), frame(n)) for n in names]
+        table = {k: f for k, _, f in shots}
+        real = t.read_frame
+        t.read_frame = lambda key: table[key]
+        try:
+            payload, events, _ = t.process([(k, ts) for k, ts, _ in shots], {}, rain(0.0), fetch=lambda k: k)
+        finally:
+            t.read_frame = real
+        self.assertEqual([e["outcome"] for e in events], ["unreadable", "unreadable", "read"])
+        self.assertEqual((payload["level"], payload["how"], payload["confidence"]), (0.3, "daylight", "low"))
+
 
 class Runs(unittest.TestCase):
 

@@ -397,6 +397,95 @@ class MirrorWater(unittest.TestCase):
             self.assertAlmostEqual(r["level"], level, delta=0.15)
 
 
+def moved(name, dx):
+    """The frame as the camera would take it turned dx pixels: everything dx columns to the right."""
+    img = Image.open(io.BytesIO(frame(name))).convert("RGB")
+    out = Image.new("RGB", img.size, (0, 0, 0))
+    out.paste(img, (dx, 0))
+    buf = io.BytesIO()
+    out.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class Sideways(unittest.TestCase):
+    """
+    The staff's column is eight pixels wide and the wet-board rules belong
+    to the columns they were worked out on: read one or two columns over,
+    25 of the 68 photos of November 2026 changed, up to 0.9 ft. The reader
+    holds the column where it has been since 2026-11-18 by the board's
+    right-hand edge.
+    """
+
+    def test_the_settled_view_is_left_alone(self):
+        # Every frame since 2026-11-18 sits within half a column of the reference.
+        for name in (DRY, WET, GLARE, STORM, NIGHT):
+            with self.subTest(photo=name[16:]):
+                cal = g.register_sideways(frame(name), g.calibration_for(TRUSS, (1280, 720)))
+                self.assertEqual(cal["side"], 0)
+                self.assertLess(abs(cal["side_measured"]), 0.5)
+
+    def test_a_camera_that_turns_a_few_columns_reads_the_same(self):
+        for name in (DRY, WET, STORM, NIGHT):
+            was = g.read_one(frame(name), TRUSS)
+            for dx in (-3, -2, 2, 3, 5):
+                with self.subTest(photo=name[16:], columns=dx):
+                    r = g.read_one(moved(name, dx), TRUSS)
+                    self.assertEqual(r["registration_side"], dx)
+                    self.assertAlmostEqual(r["level"], was["level"], delta=0.045)
+
+    def test_the_first_day_is_read_on_the_same_columns_of_the_board(self):
+        # The calibration frame itself, taken before the view settled 1.4 columns over.
+        first = f"{TRUSS}-100-4-11142026130143-SYFW00141.jpg"
+        r = g.read_one(frame(first), TRUSS)
+        self.assertEqual(r["registration_side"], -1)
+        self.assertAlmostEqual(r["level"], 1.01, delta=0.05)          # the day Max read 1.0 ft
+
+    def test_no_edge_no_move(self):
+        # The old camera has no edge in its calibration, and a blank frame shows none.
+        self.assertEqual(g.register_sideways(frame(DRY), g.calibration_for(OLD, (880, 660)))["side"], 0)
+        blank = io.BytesIO()
+        Image.new("RGB", (1280, 720), (120, 120, 120)).save(blank, format="PNG")
+        cal = g.register_sideways(blank.getvalue(), g.calibration_for(TRUSS, (1280, 720)))
+        self.assertEqual((cal["side"], cal["side_measured"]), (0, None))
+
+
+class Infrared(unittest.TestCase):
+    """
+    In infrared the board's reflection is as bright as the board. All three
+    infrared frames of November 2026 were read into it by the staff's
+    column; only the one the wall bracketed came out right.
+    """
+
+    DUSK = f"{TRUSS}-100-4-11242026160446-V-SYFW00279.jpg"    # 2026-11-24 16:04, river at 1.01 ft, read 0.81
+    DAWN = f"{TRUSS}-100-4-11252026071931-OD-SYFW00282.jpg"   # 2026-11-25 07:19, the same river, read 0.89
+
+    def test_infrared_is_told_from_daylight(self):
+        for name, grey in ((self.DUSK, True), (self.DAWN, True), (NIGHT, True), (DRY, False), (FOG, False),
+                           (GLARE, False), (STORM, False)):
+            with self.subTest(photo=name[16:]):
+                self.assertEqual(g.is_infrared(frame(name)), grey)
+
+    def test_with_only_the_staff_to_go_on_it_is_not_leaned_on(self):
+        for name in (self.DUSK, self.DAWN):
+            with self.subTest(photo=name[16:]):
+                r = g.read_one(frame(name), TRUSS)
+                self.assertTrue(r["infrared"])
+                self.assertEqual(r["confidence"], "low")
+                self.assertLess(r["level"], 0.95, "reads the surface now: give it its confidence back")
+
+    def test_a_daylight_frame_of_the_same_river_outvotes_it(self):
+        dusk = g.read_one(frame(self.DUSK), TRUSS)
+        day = g.read_one(frame(DRY), TRUSS)
+        pairs = [(x["level"], g.CONF_WEIGHT[x["confidence"]]) for x in (dusk, day)]
+        self.assertAlmostEqual(g.weighted_median(pairs), day["level"], delta=0.01)
+
+    def test_bracketed_by_the_wall_it_keeps_its_confidence(self):
+        r = g.read_one(frame(NIGHT), TRUSS)
+        self.assertTrue(r["infrared"])
+        self.assertEqual(r["wall_used"], "bracket")
+        self.assertNotEqual(r["confidence"], "low")
+
+
 class HighWater(unittest.TestCase):
 
     def test_follows_the_water_up_the_staff(self):

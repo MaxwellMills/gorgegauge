@@ -807,6 +807,19 @@ DEFAULT_CALIBRATION = {
         # what the level is taken from when the staff cannot be read.
         "wall": {"ref": "wall_ref/016578004123334.png", "x": [400, 700],
                  "skip_x": [536, 562], "rows": [110, 375], "bound_rows": [232, 375]},
+        # The right-hand edge of the board, where white paint meets the dark
+        # gap between board and rock, in four bands of twelve rows down the
+        # dry upper staff: what a frame is lined up on sideways. These are
+        # the medians of the 44 frames from 2026-11-18 to 11-28, NOT the
+        # calibration frame's (555.95, 555.45, 554.87, 554.53): the view
+        # settled 1.4 columns to the right of that in its first four days,
+        # and every rule in detect_waterline and every photo read by eye
+        # belongs to the view it settled in. The board leans a column and a
+        # half over these rows, so each band has its own column. The rows
+        # stop short of the white stripe painted across the rock (from row
+        # 283 down), where there is no dark gap to find. See FOLLOWING THE
+        # STAFF SIDEWAYS.
+        "edge": {"rows": [235, 283], "x": [557.35, 556.68, 556.36, 555.90]},
         "ref_x": [545, 552],
         "ref_rows": [219, 305],
         "ref_profile": [
@@ -875,8 +888,10 @@ def calibration_for(camera, frame_size):
         "ref_profile": cal.get("ref_profile"),
         "ref_x": cal.get("ref_x"),
         "ref_rows": cal.get("ref_rows"),
+        "edge": cal.get("edge"),
         "min_corr": float(cal.get("min_corr", 0.0)),
         "shift": 0.0,
+        "side": 0,
         "corr": None,
     }
 
@@ -986,6 +1001,117 @@ def shift_calibration(cal, dy):
         if cal.get(k) is not None:
             out[k] = round(cal[k] + dy)
     return out
+
+
+# FOLLOWING THE STAFF SIDEWAYS (added 2026-11-28). Registration above is up
+# and down only, and the staff's column is eight pixels of a board twelve
+# wide. As the Truss settled in its first days its view moved two rows down
+# and, it turned out, sideways as well: the board's edge 0.6 of a column to
+# the right of the calibration frame on 2026-11-15, 1.0 on the 17th, and 1.0
+# to 1.6 in every frame since the 18th. Nothing was watching that.
+#
+# It matters more than a column sounds. Read one or two columns to the
+# right of where they have been read since the 18th, 25 of the 68 photos
+# change, and the wet-board ones by the most: 1.09 ft became 1.96, 1.13
+# became 1.44, 2.19 became 1.96 and one went unread. The rules for a wet
+# board were worked out on particular columns of it. So the aim here is
+# not to put the column back where the calibration frame had it. It is to
+# HOLD it where it has been since the 18th, which is where every one of
+# those rules and every photo read by eye was got, if the camera moves
+# again.
+#
+# The board's left edge is no use for this: against sunlit rock it
+# disappears. Its right edge runs along a dark gap between board and wall
+# and is sharp in every frame there is, sun, rain, glare and infrared alike.
+# So that edge is found in each of the calibration's bands down the dry
+# upper staff (half way from the paint to the gap, to a fraction of a
+# column) and compared with where that band has had it. All but one of the
+# bands must show it and they must agree within SIDE_SPREAD (they do within
+# a third of a column in nine frames of ten; a paddler or a shadow across
+# one band is three columns out). The staff's columns, its registration
+# reference and the wall's search are then moved by the whole number of
+# columns nearest the median, which is none for every frame since the 18th
+# (they sit between -0.4 and +0.2). A frame where the edge cannot be found
+# (thick fog, 2 of 68) is read where the calibration says, as before.
+SIDE_SLACK = int(os.environ.get("SIDE_SLACK", "8"))              # calibration columns searched either way
+SIDE_MIN_CONTRAST = float(os.environ.get("SIDE_MIN_CONTRAST", "30"))   # paint over gap, grey levels
+SIDE_SPREAD = float(os.environ.get("SIDE_SPREAD", "1.0"))        # bands further apart than this found different things
+
+
+def staff_edge(image_bytes, cal):
+    """
+    Calibration column, to a fraction, of the board's right-hand edge in
+    each band of this frame (None for a band where it is not plainly
+    there), or None when the calibration has no "edge". The board leans a
+    column in forty rows, so each band has its own. See FOLLOWING THE STAFF
+    SIDEWAYS.
+    """
+    from io import BytesIO
+    from PIL import Image
+
+    spec = cal.get("edge")
+    if not spec:
+        return None
+    img = Image.open(BytesIO(image_bytes)).convert("L")
+    W, H = img.size
+    p = img.load()
+    kx, ky = cal["kx"], cal["ky"]
+    r0, r1 = spec["rows"]
+    bands = len(spec["x"])
+    c_lo = int(round(sum(spec["x"]) / bands)) - SIDE_SLACK - 5
+    xs = [int(round(c * kx)) for c in range(c_lo, c_lo + 2 * (SIDE_SLACK + 5) + 1)]
+    if xs[0] < 0 or xs[-1] >= W:
+        return None
+    edges = []
+    for b in range(bands):
+        edges.append(None)
+        ys = [int(round(r * ky)) for r in range(r0 + b * (r1 - r0) // bands, r0 + (b + 1) * (r1 - r0) // bands)]
+        ys = [y for y in ys if 0 <= y < H]
+        if len(ys) < 4:
+            continue
+        prof = [sum(p[x, y] for y in ys) / float(len(ys)) for x in xs]
+        i = max(range(5, len(prof) - 5), key=lambda k: prof[k - 1] - prof[k + 1])      # the steepest fall
+        hi = sum(prof[i - 4:i - 1]) / 3.0
+        lo = sum(prof[i + 2:i + 4]) / 2.0
+        if hi - lo < SIDE_MIN_CONTRAST:
+            continue
+        mid = (hi + lo) / 2.0
+        j = i - 2
+        while j < i + 2 and prof[j + 1] >= mid:
+            j += 1
+        if prof[j] >= mid > prof[j + 1]:
+            edges[-1] = c_lo + j + (prof[j] - mid) / (prof[j] - prof[j + 1])
+    return edges
+
+
+def shift_sideways(cal, dx):
+    """The calibration with the staff moved dx calibration columns (rounded to a whole one)."""
+    dx = int(round(dx))
+    if not dx:
+        return cal
+    out = dict(cal)
+    out["side"] = cal.get("side", 0) + dx
+    if cal.get("staff_x"):
+        k = int(round(dx * cal["kx"]))
+        out["staff_x"] = (cal["staff_x"][0] + k, cal["staff_x"][1] + k)
+    if cal.get("ref_x"):
+        out["ref_x"] = [v + dx for v in cal["ref_x"]]
+    return out
+
+
+def register_sideways(image_bytes, cal):
+    """
+    The calibration moved to where this frame has the staff, sideways.
+    "side_measured" is the offset found, in calibration columns, or None.
+    """
+    edges = staff_edge(image_bytes, cal)
+    if edges is None:
+        return dict(cal, side_measured=None)
+    off = [e - x for e, x in zip(edges, cal["edge"]["x"]) if e is not None]
+    if len(off) < len(edges) - 1 or max(off) - min(off) > SIDE_SPREAD:
+        return dict(cal, side_measured=None)
+    dx = statistics.median(off)
+    return dict(shift_sideways(cal, dx), side_measured=round(dx, 2))
 
 
 # -- The wall beside the staff ------------------------------------------------
@@ -1182,8 +1308,9 @@ def wall_dry_extent(image_bytes, cal):
     if ys[0] < 0 or ys[-1] >= H:
         return None
     best = None
+    side = cal.get("side", 0)                    # where the staff's own edge put the frame: see register_sideways
     for dx in (0, -1, 1, -2, 2):                 # the camera's sideways play, in calibration columns
-        xs = [min(W - 1, max(0, int(round((x + dx) * kx)))) for x in cols]
+        xs = [min(W - 1, max(0, int(round((x + side + dx) * kx)))) for x in cols]
         prof = _row_match([[px[x, y] for x in xs] for y in ys], ref_rows, WALL_STEP)
         good = sum(1 for v in prof if v >= WALL_MATCH)
         if best is None or good > best[0]:
@@ -1249,12 +1376,13 @@ def _wall_register(px, W, H, cal, cols, ref_rows, r0, r1):
     (matching rows, dy in calibration rows, match profile) or None.
     """
     kx, ky = cal["kx"], cal["ky"]
+    side = cal.get("side", 0)
 
     def profile(dy, dx):
         ys = [int(round((r + dy) * ky)) for r in range(r0, r1)]
         if ys[0] < 0 or ys[-1] >= H:
             return None
-        xs = [min(W - 1, max(0, int(round((x + dx) * kx)))) for x in cols]
+        xs = [min(W - 1, max(0, int(round((x + side + dx) * kx)))) for x in cols]
         return _row_match([[px[x, y] for x in xs] for y in ys], ref_rows, WALL_STEP)
 
     best = None
@@ -2007,6 +2135,38 @@ def numeral_and_reflection(image_bytes, cal, min_y, max_y):
     return None
 
 
+# INFRARED WITH ONLY THE STAFF TO GO ON (added 2026-11-28). At dusk, at
+# first light and in the dark the camera shoots in infrared, and in infrared
+# the board's reflection is nearly as bright as the board with no dark line
+# at the surface. The staff's column read on into it in all three infrared
+# frames there are: 0.81 and 0.89 ft on a river at 1.01 (2026-11-24 16:04,
+# 11-25 07:19) and 0.69 ft on one at 2.15 (11-28 07:12). The third was put
+# right by the wall beside the staff, which went under water at 2.2 ft. The
+# first two had no such help: at low water the wall is dry to the bottom of
+# its reference and has nothing to say, and they were published as they
+# stood, at medium confidence.
+#
+# Three frames are too few to write a rule for the surface from. What they
+# do show is when not to lean on the number: an infrared frame whose
+# reading the wall has not bracketed is low confidence, so a daylight frame
+# of the same steady river outvotes it and it never becomes the baseline.
+INFRARED_SATURATION = float(os.environ.get("INFRARED_SATURATION", "1.5"))
+
+
+def is_infrared(image_bytes):
+    """
+    A frame with no colour in it: the camera's night mode. Mean spread of
+    red, green and blue over a thumbnail is 0.2 to 0.8 in the infrared
+    frames of both cameras and never under 2.7 in a daylight one.
+    """
+    from io import BytesIO
+    from PIL import Image
+
+    small = Image.open(BytesIO(image_bytes)).convert("RGB").resize((32, 18)).tobytes()
+    spread = sum(max(small[i:i + 3]) - min(small[i:i + 3]) for i in range(0, len(small), 3))
+    return spread / (len(small) / 3.0) < INFRARED_SATURATION
+
+
 def _read_staff(image_bytes, cal, frame):
     """
     The staff's column: registration, waterline, the wall as a check on it.
@@ -2162,10 +2322,16 @@ def _read_staff(image_bytes, cal, frame):
         conf = "medium"
     else:
         conf = "low"
+    infrared = is_infrared(image_bytes)
+    if infrared and wall_used not in ("bracket", "agrees") and conf != "low":
+        # See INFRARED WITH ONLY THE STAFF TO GO ON.
+        conf = "low"
+        px_detail = f"{px_detail}; infrared, and the wall beside the staff does not bracket it"
     return {
         "level": round(max(px_level, 0.0), 2),
         "method": "pixels",
         "confidence": conf,
+        "infrared": infrared,
         "notes": f"waterline from the pixel profile at row {px_y:.0f} ({px_detail})",
         "pixel_level": round(px_level, 2),
         "pixel_waterline_y": round(px_y, 1),
@@ -2180,6 +2346,8 @@ def _read_staff(image_bytes, cal, frame):
         "registration_corr": round(corr, 3) if corr is not None else None,
         "registration_rows": partial_rows,
         "registered_on_wall_rows": wall_rows,
+        "registration_side": cal.get("side", 0),
+        "registration_side_measured": cal.get("side_measured"),
         "frame": list(frame),
     }
 
@@ -2245,8 +2413,16 @@ def read_one(image_bytes, camera=None):
 
     # ---- pixel path (calibrated cameras) ----
     if cal is not None:
+        # Sideways first, by the board's own edge. Only the staff is read
+        # that way: with the board under water there is no edge to find,
+        # what is found is in its reflection, and the wall alone has its
+        # own sideways search.
+        on_staff = register_sideways(image_bytes, cal)
+        if on_staff.get("side"):
+            log.info("    the staff is %+.1f columns from where it has been read: reading %+d over",
+                     on_staff["side_measured"], on_staff["side"])
         try:
-            return _read_staff(image_bytes, cal, frame)
+            return _read_staff(image_bytes, on_staff, frame)
         except ValueError as e:
             from_wall = _read_wall_only(image_bytes, cal, frame, str(e))
             if from_wall is None:
@@ -2820,6 +2996,7 @@ def build_closeup(sample):
     try:
         image_bytes = fetch_image_bytes(sample["key"])
         cal = calibration_for(sample["camera"], image_size(image_bytes))
+        cal = shift_sideways(cal, sample.get("registration_side") or 0)
         cal = shift_calibration(cal, float(sample.get("registration_shift") or 0.0))
         when = ""
         if sample.get("taken"):
@@ -3346,7 +3523,8 @@ def selftest(key=None):
     try:
         r = read_one(image, camera_id(key))
         out.update({k: r.get(k) for k in ("level", "confidence", "notes", "wall_dry_level", "wall_used",
-                                          "under_wet_band", "registration_corr", "registration_rows")})
+                                          "under_wet_band", "registration_corr", "registration_rows",
+                                          "registration_side_measured")})
     except Exception as e:
         out["skipped"] = str(e)
     return out

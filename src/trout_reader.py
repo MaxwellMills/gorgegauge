@@ -444,6 +444,15 @@ def read_frame(image_bytes):
 # -- Which candidate ----------------------------------------------------------
 
 AGREE_FT = float(os.environ.get("TROUT_AGREE_FT", "0.35"))
+# A DIP HAS TO AGREE MORE CLOSELY (2026-11-28, from all 682 photos). Against
+# the night frames either side on days the creek held still, the end of the
+# strip is within 0.15 ft of the level in 95 daytime photos of 100, a dip in
+# 27: most dips are a stain or a shadow. Let in at 0.35 ft they made the
+# worst readings in the archive, 0.25 to 0.45 ft low on 2026-11-09 to 18,
+# and each one became the baseline for the next. At 0.15 ft every daytime
+# reading more than 0.15 ft outside the nights around it goes (six of them),
+# and nineteen photos say "the level stands" where they gave a number.
+DIP_AGREE_FT = float(os.environ.get("TROUT_DIP_AGREE_FT", "0.15"))
 
 
 def pick(frame, expect_len=None):
@@ -451,6 +460,7 @@ def pick(frame, expect_len=None):
     (px of staff showing, how) or (None, why).
 
       "agrees"   a candidate within AGREE_FT of the last trusted reading
+                 (DIP_AGREE_FT for a dip)
       "clean"    the strip stops being white, steps down, or simply stops with
                  nothing to say mirror
       "no rise"  no surface found, but the strip runs unbroken to at least
@@ -462,9 +472,10 @@ def pick(frame, expect_len=None):
     cands = frame.get("cands") or []
     tol = AGREE_FT * PX_PER_FT
     if expect_len is not None and cands:
-        near = min(cands, key=lambda c: abs(c[1] - expect_len))
-        if abs(near[1] - expect_len) <= tol:
-            return near[1], "agrees"
+        near = [c for c in cands
+                if abs(c[1] - expect_len) <= (DIP_AGREE_FT if c[0] == "dip" else AGREE_FT) * PX_PER_FT]
+        if near:
+            return min(near, key=lambda c: abs(c[1] - expect_len))[1], "agrees"
     # Where the white stops is the surface if anything is; then a step; the
     # end of the strip only when nothing says mirror (a reflection gives
     # itself away by outrunning the board).
@@ -524,6 +535,29 @@ def pick(frame, expect_len=None):
 # settles and several at once when the camera is handled, and a fogged lens
 # can put it anywhere. A top more than TOP_JUMP_PX from the last one is not
 # used until a second photo puts it in the same new place.
+#
+# STARTING FROM DAYLIGHT (added 2026-11-28). A first reading has to come
+# from the dark, and a baseline lapses after four days. From 2026-05-08 to
+# 07-11 the camera's schedule had no photo in the dark at all, and on those
+# rules the 104 photos of those 65 days give no reading: nothing to start
+# from, though the same mark on the strip showed morning after morning as
+# the creek fell from 0.6 ft to the foot of the board.
+#
+# What is not water does not keep its place. A shadow moves with the sun,
+# the stained foot of the board goes dark only in afternoon shade, a boat
+# leaves. So with no baseline, a mark found in three daytime photos within
+# DAY_START_FT of itself, on two different days and at times of day at
+# least DAY_START_HOURS apart, is the surface; of two such marks the lower
+# is (the upper is the stain's edge: taking the higher is a foot out three
+# times in the archive). Tried at every daytime photo that has night
+# readings either side, 300 of them: it finds such a mark in 204, never
+# more than 0.3 ft outside the two nights (0.2 at worst), and about 0.07 ft
+# low, as every daytime reading here is. Replayed run by run, those 65 days
+# read 0.5 ft on 05-21 falling to 0.0 by 07-10, and the night frames pick
+# up at 0.15 on 07-12. The reading is published at low confidence and
+# judged like any other from then on, so the first night frame to come
+# back takes over. It follows a falling creek; a rise it is as slow to
+# believe as any daytime photo is (see Up, above).
 
 MAX_RISE_FT_PER_H = float(os.environ.get("TROUT_MAX_RISE_FT_PER_H", "0.6"))
 NIGHT_FREE_RISE_FT = float(os.environ.get("TROUT_NIGHT_FREE_RISE_FT", "1.0"))
@@ -531,6 +565,9 @@ FLOW_RISE = float(os.environ.get("TROUT_FLOW_RISE", "0.06"))
 STALE_TRUST_H = float(os.environ.get("TROUT_STALE_TRUST_H", "96"))
 CONFIRM_GAP_H = float(os.environ.get("TROUT_CONFIRM_GAP_H", "2"))
 TOP_JUMP_PX = float(os.environ.get("TROUT_TOP_JUMP_PX", "6"))
+DAY_START_FT = float(os.environ.get("TROUT_DAY_START_FT", "0.10"))
+DAY_START_PHOTOS = int(os.environ.get("TROUT_DAY_START_PHOTOS", "3"))
+DAY_START_HOURS = float(os.environ.get("TROUT_DAY_START_HOURS", "2"))
 
 
 def is_dark(frame, taken):
@@ -543,11 +580,34 @@ def recession_allowance(level, hours):
     return (0.3 * max(level - 1.0, 0.0) + 0.25) * hours / 24.0 + 0.15
 
 
-def judge(frame, taken, trusted, flow_rise=None):
+def daylight_start(frame, taken, earlier):
+    """
+    px of staff showing, for a daytime photo with no baseline to check it
+    against, or None. earlier: [(taken, cands)] for the daytime photos
+    before this one. See STARTING FROM DAYLIGHT.
+    """
+    if frame.get("blocked"):
+        return None
+    tol = DAY_START_FT * PX_PER_FT
+    recent = [(t0, c0) for t0, c0 in earlier or []
+              if 0 <= (taken - t0).total_seconds() <= STALE_TRUST_H * 3600]
+    best = None
+    for _, length, _ in frame.get("cands") or []:
+        when = [t0 for t0, c0 in recent if any(abs(c[1] - length) <= tol for c in c0)] + [taken]
+        clock = [w.hour + w.minute / 60.0 for w in when]
+        if (len(when) >= DAY_START_PHOTOS and len({w.date() for w in when}) >= 2
+                and max(clock) - min(clock) >= DAY_START_HOURS):
+            best = length if best is None else max(best, length)
+    return best
+
+
+def judge(frame, taken, trusted, flow_rise=None, earlier=None):
     """
     What to do with one photo. trusted is the last believed reading
     ({"level", "length", "taken"}) or None; flow_rise(t0, t1) is the
-    fractional rise at Underwood over those hours, or None if unknown.
+    fractional rise at Underwood over those hours, or None if unknown;
+    earlier is [(taken, cands)] for the daytime photos before this one,
+    for daylight_start.
 
     Returns {"outcome": ...}:
       "read"        publish "level" (with "length", "how", "confidence")
@@ -559,6 +619,11 @@ def judge(frame, taken, trusted, flow_rise=None):
         return {"outcome": "unreadable", "why": frame.get("why", "no staff")}
     if trusted is not None and (taken - trusted["taken"]).total_seconds() > STALE_TRUST_H * 3600:
         trusted = None                               # too long ago to argue with
+    if trusted is None and not is_dark(frame, taken):
+        length = daylight_start(frame, taken, earlier)
+        if length is not None:
+            return {"outcome": "read", "level": level_of(length), "length": length,
+                    "how": "daylight", "confidence": "low"}
     length, how = pick(frame, trusted["length"] if trusted else None)
     if length is None:
         if how == "no rise":
@@ -619,6 +684,16 @@ def fetch_flow_series(days=7):
     except Exception as e:
         log.warning("USGS flow unavailable: %s", e)
         return []
+
+
+def flow_at(series, when):
+    """The flow at Underwood nearest `when` (camera clock), or None with nothing within three hours of it."""
+    if not series:
+        return None
+    i = bisect.bisect_left([s[0] for s in series], when)
+    near = [series[j] for j in (i - 1, i) if 0 <= j < len(series)]
+    at, q = min(near, key=lambda s: abs((s[0] - when).total_seconds()))
+    return q if abs((at - when).total_seconds()) <= 3 * 3600 else None
 
 
 def flow_rise_from(series, lead_h=6.0, lag_h=3.0):
@@ -877,6 +952,7 @@ def process(frames, previous, flow_rise=None, fetch=fetch_image_bytes):
     events = []
     closeup = None
     pending = []                                         # held readings, for a later one to agree with
+    seen = []                                            # (taken, cands) of daytime photos, for daylight_start
     last_top = previous.get("staff_top_row")
     odd_top = None
     for key, taken in frames:
@@ -894,7 +970,9 @@ def process(frames, previous, flow_rise=None, fetch=fetch_image_bytes):
                              "why": f"the staff's top is {abs(frame['top'] - last_top):.0f} px from where it was"}
             else:
                 last_top, odd_top = frame["top"], None
-        verdict = judge(frame, taken, trusted, flow_rise)
+        verdict = judge(frame, taken, trusted, flow_rise, seen)
+        if frame.get("ok") and frame.get("cands") and not is_dark(frame, taken):
+            seen.append((taken, frame["cands"]))
         if verdict["outcome"] == "held":
             dark = is_dark(frame, taken)
             backed = [p for p in pending
@@ -1021,8 +1099,12 @@ def main(reread=False):
     if payload is None:
         log.info("Nothing readable yet; the page stays as it is.")
         return None
-    if series and any(e["outcome"] == "read" for e in events):
-        payload["usgs_cfs"] = series[-1][1]              # the flow at Underwood when the number was read
+    reads = [e for e in events if e["outcome"] == "read"]
+    if series and reads:
+        # The flow at Underwood when the photo was taken, not when it was
+        # read: a held photo may be believed hours later, and a reread goes
+        # back days (every history entry of 2026-11-25 to 28 said 843 cfs).
+        payload["usgs_cfs"] = flow_at(series, reads[-1]["taken"]) or series[-1][1]
 
     # The grid goes on the newest photo that shows the staff, believed or
     # not. It is drawn again when that photo's reading comes to be believed
@@ -1057,7 +1139,6 @@ def main(reread=False):
         print(json.dumps(payload, indent=2))
         return None
     put_json(OUTPUT_KEY, payload)
-    reads = [e for e in events if e["outcome"] == "read"]
     if reads:
         history = read_json(HISTORY_KEY, [])
         if not isinstance(history, list):
@@ -1074,7 +1155,7 @@ def main(reread=False):
                 "confidence": e["confidence"],
                 "infrared": bool(e["ir"]),
                 "image_key": e["key"],
-                "usgs_cfs": payload.get("usgs_cfs"),
+                "usgs_cfs": flow_at(series, e["taken"]),
                 "reader_version": READER_VERSION,
             })
         history.sort(key=lambda h: datetime.strptime(h["photo_stamp"], STAMP_FMT))
