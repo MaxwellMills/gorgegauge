@@ -148,6 +148,16 @@ photos of this staff from the old camera, 394 to 5,240 cfs, two floods):
     the surface is now decided by whether the column between them is board
     or water, not by which has more brightening under it (THE END OF THE
     STAFF). The two left are described there.
+
+Revised 2026-11-29, after the first photo taken in full dark:
+
+  * Infrared. The board runs into its own reflection and the wall, lit by
+    the flash, does not match its daylight reference, so the staff's column
+    read low and the wall read a flood (6.3 ft on a river at 2.0). In an
+    infrared frame the level now comes from the rock right beside the
+    board, which is lit down to the water and black from there (THE ROCK
+    GOES DARK). All four infrared photos of this staff read within 0.05 ft
+    of what they show.
 """
 
 import os
@@ -807,6 +817,11 @@ DEFAULT_CALIBRATION = {
         # what the level is taken from when the staff cannot be read.
         "wall": {"ref": "wall_ref/016578004123334.png", "x": [400, 700],
                  "skip_x": [536, 562], "rows": [110, 375], "bound_rows": [232, 375]},
+        # The rock right beside the board, each side: how many columns of
+        # it are averaged, and how many are left out next to the board for
+        # its edge and its shadow. In infrared that rock is lit and the
+        # water is black. See THE ROCK GOES DARK.
+        "sides": {"band": 24, "gap": 6},
         # The right-hand edge of the board, where white paint meets the dark
         # gap between board and rock, in four bands of twelve rows down the
         # dry upper staff: what a frame is lined up on sideways. These are
@@ -885,6 +900,7 @@ def calibration_for(camera, frame_size):
         "highest_mark": max(v for v, _ in pts),
         "band_top": cal.get("band_top"),
         "wall": cal.get("wall"),
+        "sides": cal.get("sides"),
         "ref_profile": cal.get("ref_profile"),
         "ref_x": cal.get("ref_x"),
         "ref_rows": cal.get("ref_rows"),
@@ -2150,6 +2166,10 @@ def numeral_and_reflection(image_bytes, cal, min_y, max_y):
 # do show is when not to lean on the number: an infrared frame whose
 # reading the wall has not bracketed is low confidence, so a daylight frame
 # of the same steady river outvotes it and it never becomes the baseline.
+#
+# 2026-11-29: the fourth frame brought the rule (THE ROCK GOES DARK, below),
+# and all four now read where the river was. This still holds for an
+# infrared frame that rule finds nothing in.
 INFRARED_SATURATION = float(os.environ.get("INFRARED_SATURATION", "1.5"))
 
 
@@ -2165,6 +2185,129 @@ def is_infrared(image_bytes):
     small = Image.open(BytesIO(image_bytes)).convert("RGB").resize((32, 18)).tobytes()
     spread = sum(max(small[i:i + 3]) - min(small[i:i + 3]) for i in range(0, len(small), 3))
     return spread / (len(small) / 3.0) < INFRARED_SATURATION
+
+
+# THE ROCK GOES DARK (added 2026-11-29). The fourth infrared photo of this
+# staff, 2026-11-28 21:24, the first taken in full dark: the river at the
+# foot of the "2", and the reader said 6.3 ft. The staff's column had read
+# on down the board's reflection to 0.97 ft, as it does in infrared; the
+# wall beside it, lit flat by the flash, matched its daylight reference for
+# a few rows at the top and no further, which the reader took for a river
+# over the "6"; and with "no step on the staff" up there the level came from
+# the wall. The gate refused it, and the page sat on the afternoon's number
+# for fifteen hours saying a photo had been skipped.
+#
+# What an infrared photo does show is plainer than either. The flash lights
+# the rock and the board; still water sends it away and is black, except
+# where it mirrors the board. So the board's column is the one place the
+# surface cannot be seen, and the rock right beside it, on both sides, is
+# where it can: lit down to the water, dark from there. In all four infrared
+# photos the two sides fall by a quarter to a third within a row or two of
+# each other, at the surface:
+#
+#     2026-11-24 16:04   river 1.01 ft   rock goes dark at 0.97   (was read 0.81)
+#     2026-11-25 07:19         1.01                        1.01   (0.89)
+#     2026-11-28 07:12         2.15                        2.20   (2.12, by the wall)
+#     2026-11-28 21:24         2.0                         1.96   (6.27)
+#
+# Wet rock is darker than dry rock too, and the rock is wet to the same
+# height as the board: both sides also fall at the top of the wet band (at
+# 3.1 ft in the two photos of the 28th). The surface is always under that,
+# and what is under it is black water, where under the band top it is wet
+# rock, still lit: 20 to 55 grey levels brighter than the darkest rows
+# further down that side, against 0 to 4 under the surface. So the surface
+# is the highest place where both sides fall, the board's column falls with
+# them (board above, its dimmer reflection below), and the rows under the
+# fall are as dark as that side gets. "The lowest fall" was tried first and
+# is wrong: with the river higher there is more open water in view, its
+# ripples fall on all three columns at once somewhere, and the reader went
+# to the bottom of the frame in simulation.
+#
+# Only in infrared, where there is no sun, sky or brown water to make the
+# river brighter than the rock, and only for a camera whose calibration
+# names its "sides". Four photos is what this rests on; each new infrared
+# photo should be looked at and added to READ_BY_EYE in the tests.
+SIDE_FALL = float(os.environ.get("SIDE_FALL", "0.18"))            # each side falls by this fraction of itself
+SIDE_FALL_MIN = float(os.environ.get("SIDE_FALL_MIN", "12"))      # and by this many grey levels
+SIDE_STAFF_FALL = float(os.environ.get("SIDE_STAFF_FALL", "25"))  # board over its reflection, grey levels
+SIDE_APART = 2                                                    # rows the two sides may differ by
+SIDE_WATER = float(os.environ.get("SIDE_WATER", "10"))            # water under the fall: this near the darkest rows below
+
+
+def infrared_surface(image_bytes, cal):
+    """
+    Frame row of the surface in an infrared frame, from the rock either side
+    of the staff going dark, or None when the calibration names no sides or
+    no row shows it. cal must be registered to the frame.
+    """
+    from io import BytesIO
+    from PIL import Image
+
+    spec = cal.get("sides")
+    if not spec or not cal.get("staff_x") or cal.get("staff_top_y") is None:
+        return None
+    img = Image.open(BytesIO(image_bytes)).convert("L")
+    W, H = img.size
+    px = img.load()
+    x0, x1 = cal["staff_x"]
+    band = max(4, int(round(spec["band"] * cal["kx"])))
+    gap = max(1, int(round(spec["gap"] * cal["kx"])))
+    if x0 - gap - band < 0 or x1 + 1 + gap + band > W:
+        return None
+    # From just over the highest numeral down: at the very top of the board
+    # the rock has a dark seam on both sides (6.6 to 6.8 ft on the Truss)
+    # that looks the same as a surface to this test.
+    top = max(0, int(cal["staff_top_y"]), int(cal["a"] + cal["b"] * (cal["highest_mark"] + 0.3)))
+    bottom = min(H - 1, int(cal["a"] + cal["b"] * (cal["lowest_mark"] - 1.5)))
+    ys = list(range(top, bottom))
+    if len(ys) < 20:
+        return None
+
+    def column(xa, xb):
+        return [sum(px[x, y] for x in range(xa, xb)) / float(xb - xa) for y in ys]
+
+    left = column(x0 - gap - band, x0 - gap)
+    right = column(x1 + 1 + gap, x1 + 1 + gap + band)
+    board = column(x0, x1 + 1)
+
+    def fall(v, i):
+        """Grey levels lost across row i (four rows over it, four under), if that is a fall."""
+        above = sum(v[i - 4:i]) / 4.0
+        lost = above - sum(v[i + 1:i + 5]) / 4.0
+        return lost if lost >= max(SIDE_FALL_MIN, SIDE_FALL * above) else None
+
+    def darkest_under(v, i):
+        """The darkest five rows of this side anywhere under row i."""
+        return min(sum(v[j:j + 5]) / 5.0 for j in range(i + 2, len(v) - 4))
+
+    found = []
+    for i in range(6, len(ys) - 12):
+        on_left = fall(left, i)
+        if on_left is None:
+            continue
+        on_right = [f for f in (fall(right, i + d) for d in range(-SIDE_APART, SIDE_APART + 1)) if f is not None]
+        if not on_right:
+            continue
+        if sum(board[i - 6:i - 1]) / 5.0 - sum(board[i + 3:i + 8]) / 5.0 < SIDE_STAFF_FALL:
+            continue
+        # Under it is water, not wet rock: on one side at least, as dark as
+        # that side gets anywhere below. (The other may be mirroring a
+        # bright ledge: the left side does at 1 ft.) Under the top of the
+        # wet band both sides are 20 to 55 grey levels short of that.
+        if min(sum(v[i + 2:i + 7]) / 5.0 - darkest_under(v, i) for v in (left, right)) > SIDE_WATER:
+            continue
+        found.append((i, on_left + max(on_right)))
+    if not found:
+        return None
+    # The highest stretch of such rows (anything lower is a ripple in open
+    # water), and the middle of it by weight of the fall.
+    run = [found[0]]
+    for item in found[1:]:
+        if item[0] - run[-1][0] > 2:
+            break
+        run.append(item)
+    centre = sum(ys[i] * f for i, f in run) / sum(f for _, f in run)
+    return {"y": round(centre, 1), "rows": len(run)}
 
 
 def _read_staff(image_bytes, cal, frame):
@@ -2209,10 +2352,24 @@ def _read_staff(image_bytes, cal, frame):
     # The wall beside the staff: water cannot be where it is visibly dry.
     wall = wall_dry_extent(image_bytes, cal)
     wall_used = None
+    infrared = is_infrared(image_bytes)
+    beside = infrared_surface(image_bytes, cal) if infrared else None
+    if beside is not None:
+        # In infrared the board runs into its own reflection and the wall
+        # does not look like its daylight self; the rock right beside the
+        # board shows the surface. See THE ROCK GOES DARK.
+        first = "nothing" if px_y is None else f"{level_at(cal, px_y):.2f} ft"
+        log.info("    infrared: the rock either side of the staff goes dark at %.2f ft "
+                 "(the staff's own column said %s)", level_at(cal, beside["y"]), first)
+        px_y, px_q = beside["y"], 0.30
+        px_detail = (f"infrared: the rock on both sides of the staff goes dark here, which is the "
+                     f"surface; the staff's own column, reading into its reflection, said {first}")
+        flags = {"reflection": False, "band": False, "under_band": False, "sides": True}
+        wall_used = "sides"
     # When the wall stops well above where it does at low water, the surface
     # is just under where it stops: read the staff in that stretch. See THE
     # WALL FROM THE OTHER SIDE.
-    if (wall is not None and not wall["to_limit"]
+    elif (wall is not None and not wall["to_limit"]
             and wall["dry_to_y"] <= (cal["wall"]["rows"][1] - WALL_HIGH_ROWS) * cal["ky"] + dy):
         ppf = cal["px_per_ft"]
         top_y = wall["dry_to_y"] - WALL_TOL_FT * ppf
@@ -2312,6 +2469,12 @@ def _read_staff(image_bytes, cal, frame):
 
     if flags.get("band") or flags.get("wall"):
         conf = "low"
+    elif flags.get("sides") and (partial_rows is not None or wall_rows is not None):
+        # The rock shows which row the surface is on; what level that row
+        # is depends on the registration, and this one is not the staff's
+        # own full reference. (A simulated wet board at dusk registered
+        # twelve rows out and read half a foot low.)
+        conf = "low"
     elif partial_rows is not None or wall_rows is not None:
         # Read, but on a shorter registration than the calibration was
         # validated with, or on the wall's.
@@ -2322,11 +2485,10 @@ def _read_staff(image_bytes, cal, frame):
         conf = "medium"
     else:
         conf = "low"
-    infrared = is_infrared(image_bytes)
-    if infrared and wall_used not in ("bracket", "agrees") and conf != "low":
+    if infrared and wall_used not in ("bracket", "agrees", "sides") and conf != "low":
         # See INFRARED WITH ONLY THE STAFF TO GO ON.
         conf = "low"
-        px_detail = f"{px_detail}; infrared, and the wall beside the staff does not bracket it"
+        px_detail = f"{px_detail}; infrared, and neither the rock nor the wall beside the staff brackets it"
     return {
         "level": round(max(px_level, 0.0), 2),
         "method": "pixels",

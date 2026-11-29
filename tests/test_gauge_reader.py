@@ -52,6 +52,9 @@ WASHED = f"{TRUSS}-100-4-11202026092430-C-SYFW00206.jpg" # 2026-11-20 09:24, sun
 SHADOW = f"{TRUSS}-100-4-11142026122734-SYFW00138.jpg"   # 2026-11-14 12:27, staff half in sun; 1.0 ft that day
 STORM = f"{TRUSS}-77-3-11272026152204-V-SYFW00343.jpg"   # 2026-11-27 15:22, brown water at the foot of the "2"
 NIGHT = f"{TRUSS}-76-4-11282026071228-OD-SYFW00346.jpg"  # 2026-11-28 07:12, infrared, a third of the "2" covered
+DARK = f"{TRUSS}-70-4-11282026212437-C-SYFW00355.jpg"    # 2026-11-28 21:24, infrared in full dark, water at the foot of the "2"
+DUSK = f"{TRUSS}-100-4-11242026160446-V-SYFW00279.jpg"   # 2026-11-24 16:04, infrared, river at 1.01 ft
+DAWN = f"{TRUSS}-100-4-11252026071931-OD-SYFW00282.jpg"  # 2026-11-25 07:19, infrared, the same river
 
 CACHE = os.path.join(tempfile.gettempdir(), "gorgegauge-test-frames")
 
@@ -240,6 +243,11 @@ READ_BY_EYE = [
     (DRY, 1.01, 0.05, "dry board, flat water"),
     (GLARE, 1.01, 0.08, "the same day, sun on the staff"),
     (WET, 1.13, 0.08, "wet band from the 2 down; published as 1.9 on 2026-11-26 (Max that morning: 1.2 ish)"),
+    (DARK, 2.0, 0.08, "infrared in full dark: the whole 2 showing, black water at its foot (read 6.27 off the wall)"),
+    (DUSK, 1.01, 0.06, "infrared at dusk; the river read 1.01 in daylight an hour before (read 0.81 down the reflection)"),
+    (DAWN, 1.01, 0.06, "infrared at first light, the same river (read 0.89)"),
+    (f"{TRUSS}-69-4-11292026065233-OD-SYFW00356.jpg", 1.83, 0.08,
+     "infrared at first light: the whole 2 and a strip of board under it (the deployed reader said 6.27 again)"),
 ]
 
 
@@ -325,16 +333,15 @@ class Storm(unittest.TestCase):
                 self.assertAlmostEqual(r["level"], level, delta=0.2)
 
     def test_and_in_infrared(self):
-        # Never above the water, and not far under it. KNOWN LIMIT: in
-        # infrared the staff fades into its reflection over half a dozen
-        # rows and the reader takes the bottom of the fade, 0.15 ft low to
-        # 4 ft and up to 0.4 ft low above that. Only a numeral on wet board
-        # is cured (NUMERAL GOING UNDER).
-        for level, slack in ((2.5, 0.25), (3.0, 0.25), (3.6, 0.25), (4.2, 0.25), (4.5, 0.45), (5.0, 0.45)):
-            with self.subTest(level=level):
-                r = g.read_one(raised(NIGHT, level), TRUSS)
-                self.assertLessEqual(r["level"], level + 0.1)
-                self.assertGreaterEqual(r["level"], level - slack)
+        # In infrared the staff fades into its reflection over half a dozen
+        # rows, and the staff's column took the bottom of the fade: 0.15 ft
+        # low to 4 ft and up to 0.45 ft low above that. The rock beside the
+        # board shows the surface itself (THE ROCK GOES DARK).
+        for name in (NIGHT, DARK, DUSK):
+            for level in (2.5, 3.0, 3.6, 4.2, 4.5, 5.0, 5.5, 6.0):
+                with self.subTest(photo=name[16:30], level=level):
+                    r = g.read_one(raised(name, level), TRUSS)
+                    self.assertAlmostEqual(r["level"], level, delta=0.15)
 
     def test_three_photos_of_a_river_that_did_not_move_read_the_same(self):
         # 7:12 (infrared), 8:12 and 9:24 on 2026-11-28, flow at Underwood 860
@@ -451,39 +458,80 @@ class Sideways(unittest.TestCase):
 
 class Infrared(unittest.TestCase):
     """
-    In infrared the board's reflection is as bright as the board. All three
-    infrared frames of November 2026 were read into it by the staff's
-    column; only the one the wall bracketed came out right.
+    In infrared the board's reflection is as bright as the board, and the
+    staff's column read on into it in every infrared frame there was: 0.81
+    and 0.89 ft on a river at 1.01, 0.69 on one at 2.15. Then the first
+    frame in full dark, 2026-11-28 21:24: the wall, lit by the flash, did
+    not match its daylight reference, the reader took that for a flood and
+    said 6.3 ft on a river at 2.0. The page sat on the afternoon's number
+    for fifteen hours. The rock right beside the board is lit down to the
+    water and black from there, and that is what is read now.
     """
 
-    DUSK = f"{TRUSS}-100-4-11242026160446-V-SYFW00279.jpg"    # 2026-11-24 16:04, river at 1.01 ft, read 0.81
-    DAWN = f"{TRUSS}-100-4-11252026071931-OD-SYFW00282.jpg"   # 2026-11-25 07:19, the same river, read 0.89
+    ALL = ((DUSK, 1.01), (DAWN, 1.01), (NIGHT, 2.15), (DARK, 2.0))
 
     def test_infrared_is_told_from_daylight(self):
-        for name, grey in ((self.DUSK, True), (self.DAWN, True), (NIGHT, True), (DRY, False), (FOG, False),
+        for name, grey in ((DUSK, True), (DAWN, True), (NIGHT, True), (DARK, True), (DRY, False), (FOG, False),
                            (GLARE, False), (STORM, False)):
             with self.subTest(photo=name[16:]):
                 self.assertEqual(g.is_infrared(frame(name)), grey)
 
-    def test_with_only_the_staff_to_go_on_it_is_not_leaned_on(self):
-        for name in (self.DUSK, self.DAWN):
+    def test_every_infrared_photo_reads_where_the_rock_goes_dark(self):
+        for name, level in self.ALL:
             with self.subTest(photo=name[16:]):
                 r = g.read_one(frame(name), TRUSS)
                 self.assertTrue(r["infrared"])
-                self.assertEqual(r["confidence"], "low")
-                self.assertLess(r["level"], 0.95, "reads the surface now: give it its confidence back")
+                self.assertEqual(r["wall_used"], "sides")
+                self.assertAlmostEqual(r["level"], level, delta=0.08)
+                self.assertEqual(r["confidence"], "medium")
 
-    def test_a_daylight_frame_of_the_same_river_outvotes_it(self):
-        dusk = g.read_one(frame(self.DUSK), TRUSS)
+    def test_the_dark_photo_is_not_a_flood(self):
+        r = g.read_one(frame(DARK), TRUSS)
+        self.assertLess(r["level"], 2.1, "the whole 2 is showing")
+        self.assertGreater(r["level"], 1.9, "and the water is at its foot")
+
+    def test_the_top_of_the_wet_band_is_not_the_surface(self):
+        # On 2026-11-28 the rock was wet, and darker, from 3.1 ft down in
+        # both photos: both sides fall there too.
+        for name in (NIGHT, DARK):
+            with self.subTest(photo=name[16:]):
+                img, cal = registered(name)
+                found = g.infrared_surface(frame(name), cal)
+                self.assertLess(g.level_at(cal, found["y"]), 2.5)
+
+    def test_daylight_is_left_alone(self):
+        for name in (DRY, WET, STORM, FOG):
+            with self.subTest(photo=name[16:]):
+                try:
+                    r = g.read_one(frame(name), TRUSS)
+                except ValueError:
+                    continue
+                self.assertNotEqual(r["wall_used"], "sides")
+
+    def test_a_camera_with_no_sides_named_is_read_as_before(self):
+        cal = g.calibration_for(OLD, (880, 660))
+        self.assertIsNone(g.infrared_surface(frame(DARK), cal))
+
+    def test_nothing_found_and_it_is_not_leaned_on(self):
+        # With the rule finding nothing, an infrared frame goes back to the
+        # staff's column, and is low confidence unless the wall brackets it.
+        keep = g.infrared_surface
+        g.infrared_surface = lambda *a, **k: None
+        try:
+            for name in (DUSK, DAWN):
+                with self.subTest(photo=name[16:]):
+                    r = g.read_one(frame(name), TRUSS)
+                    self.assertEqual(r["confidence"], "low")
+            r = g.read_one(frame(NIGHT), TRUSS)
+            self.assertEqual(r["wall_used"], "bracket")
+            self.assertNotEqual(r["confidence"], "low")
+        finally:
+            g.infrared_surface = keep
+
+    def test_a_daylight_frame_of_the_same_river_agrees_with_it(self):
+        dusk = g.read_one(frame(DUSK), TRUSS)
         day = g.read_one(frame(DRY), TRUSS)
-        pairs = [(x["level"], g.CONF_WEIGHT[x["confidence"]]) for x in (dusk, day)]
-        self.assertAlmostEqual(g.weighted_median(pairs), day["level"], delta=0.01)
-
-    def test_bracketed_by_the_wall_it_keeps_its_confidence(self):
-        r = g.read_one(frame(NIGHT), TRUSS)
-        self.assertTrue(r["infrared"])
-        self.assertEqual(r["wall_used"], "bracket")
-        self.assertNotEqual(r["confidence"], "low")
+        self.assertAlmostEqual(dusk["level"], day["level"], delta=0.06)
 
 
 class HighWater(unittest.TestCase):
