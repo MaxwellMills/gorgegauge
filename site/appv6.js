@@ -135,6 +135,22 @@ function levelLabel(l) {
   return l < 2.5 ? "Chill" : l < 4.0 ? "A Vibe" : l < 6.0 ? "Spicy" : "Wildin'";
 }
 
+// How far to trust the number on the page: "high", "medium" or "low".
+// The reader grades each reading when it publishes it. The page knows what
+// has happened since: a newer photo that was refused or could not be read
+// means the number is older than the river (medium, and low once it is more
+// than half a day old); a number estimated from the rock wall, or one more
+// than a day and a half old, is low whatever the reader said at the time.
+function gaugeConfidence(d, ageH) {
+  const order = ["low", "medium", "high"];
+  let i = order.indexOf(String(d.confidence || "").toLowerCase());
+  if (i < 0) i = 1;
+  const age = ageH != null && isFinite(ageH) ? ageH : 0;
+  if (d.unread && d.unread.photo_time) i = Math.min(i, age > 12 ? 0 : 1);
+  if (d.estimate_note || age > 36) i = 0;
+  return order[i];
+}
+
 async function loadGauge() {
   try {
     const bust = GAUGE_URL.includes("?") ? "&" : "?";
@@ -177,45 +193,25 @@ async function loadGauge() {
     // Timestamp
     const readAt = document.getElementById("gaugeReadAt");
     if (readAt && d.read_at) {
-      let text = "Last read: " + d.read_at;
       const ageH = d.read_at_iso
         ? (Date.now() - new Date(d.read_at_iso).getTime()) / 3600000
         : null;
-      if (d.unread && d.unread.photo_time && d.unread.kind === "held" && d.unread.held_level != null) {
-        // The reader read a newer photo and did not believe the result: it
-        // is further from the last reading than the river moves in that
-        // time, or the flow gauge downstream did not move with it. It is
-        // read again every run and published once the flow agrees.
-        text += " · " + d.unread.photo_time + " photo skipped (read "
-          + parseFloat(d.unread.held_level).toFixed(1) + " ft, looks off)";
-        readAt.style.color = "#f97316";
-      } else if (d.unread && d.unread.photo_time) {
-        // The reader found a newer photo and could not read a level from it
-        // (staff under water, glare, fog on the lens). The number above is
-        // older than the newest photo in the gallery; say so.
-        text += " · " + d.unread.photo_time + " photo unreadable";
-        readAt.style.color = "#f97316";
-      } else if (d.estimate_note) {
-        // The staff could not be read (high water, or the river over the
-        // top of it) and the number comes from the rock wall instead.
-        text += " · " + d.estimate_note;
-        readAt.style.color = "#f97316";
-      } else if (d.confidence === "low" && d.notes && /wet band|estimate/i.test(d.notes)) {
-        // The reader's own cross-check (staff moved, river flow did not)
-        // doubts this number. The notes line says so on wide screens only;
-        // phones hide it, so it goes here too.
-        text += " · rough read";
-        readAt.style.color = "#f97316";
-      } else if (ageH != null && isFinite(ageH) && ageH > 36) {
-        text += " · no new photos since";
-        readAt.style.color = "#f97316";
-      }
-      readAt.textContent = text;
+      // When, and how far to trust it: one word, nothing else. Why a photo
+      // was skipped or the staff could not be read is the reader's business
+      // (it is all in the JSON); the page only says what it does to the
+      // number.
+      const conf = gaugeConfidence(d, ageH);
+      readAt.style.color = "";
+      readAt.textContent = "Last read: " + d.read_at + " · ";
+      const confEl = document.createElement("span");
+      confEl.textContent = "Confidence: " + conf;
+      confEl.style.color = { high: "#22c55e", medium: "#eab308", low: "#f97316" }[conf];
+      readAt.appendChild(confEl);
     }
 
     // Where the number came from, in one plain sentence. The reader writes
     // "summary"; older JSON only has the technical "notes", which stay out
-    // of the page except for a wet-band warning.
+    // of the page.
     const notesEl = document.getElementById("gaugeNotes");
     if (notesEl) {
       const parts = [];
@@ -226,9 +222,6 @@ async function loadGauge() {
           `range ${parseFloat(d.low).toFixed(1)}\u2013${parseFloat(d.high).toFixed(1)} ft`
           + ` across ${d.images_analyzed || d.readings?.length || 0} photos`
         );
-      }
-      if (d.notes && /wet band/i.test(d.notes)) {
-        parts.push("Staff is wet, so this is a rough read.");
       }
       notesEl.textContent = parts.join(" ");
       notesEl.title = parts.join(" ");
