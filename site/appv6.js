@@ -141,14 +141,30 @@ function levelLabel(l) {
 // means the number is older than the river (medium, and low once it is more
 // than half a day old); a number estimated from the rock wall, or one more
 // than a day and a half old, is low whatever the reader said at the time.
-function gaugeConfidence(d, ageH) {
+function gaugeConfidence(d, ageH, pulse) {
   const order = ["low", "medium", "high"];
   let i = order.indexOf(String(d.confidence || "").toLowerCase());
   if (i < 0) i = 1;
   const age = ageH != null && isFinite(ageH) ? ageH : 0;
   if (d.unread && d.unread.photo_time) i = Math.min(i, age > 12 ? 0 : 1);
   if (d.estimate_note || age > 36) i = 0;
+  // The reader writes husumReader.json every ten minutes, day and night.
+  // If that has stopped, nothing is looking at the photos and the number
+  // is whatever it was when it stopped. (No file, or no answer: no change.)
+  const beat = pulse && pulse.checked_at_iso ? new Date(pulse.checked_at_iso).getTime() : NaN;
+  if (isFinite(beat) && Date.now() - beat > 2 * 3600000) i = 0;
   return order[i];
+}
+
+async function loadPulse() {
+  try {
+    const url = GAUGE_URL.replace("husumGauge.json", "husumReader.json");
+    if (url === GAUGE_URL) return null;
+    const res = await fetch(url + (url.includes("?") ? "&" : "?") + "v=" + Date.now(), { cache: "no-store" });
+    return res.ok ? await res.json() : null;
+  } catch (e) {
+    return null;
+  }
 }
 
 async function loadGauge() {
@@ -158,6 +174,7 @@ async function loadGauge() {
     if (!res.ok) return; // no reading yet — strip stays hidden
     const d = await res.json();
     if (d.error || d.level == null) return;
+    const pulse = await loadPulse();
 
     const color = levelColor(d.level);
 
@@ -200,7 +217,7 @@ async function loadGauge() {
       // was skipped or the staff could not be read is the reader's business
       // (it is all in the JSON); the page only says what it does to the
       // number.
-      const conf = gaugeConfidence(d, ageH);
+      const conf = gaugeConfidence(d, ageH, pulse);
       readAt.style.color = "";
       readAt.textContent = "Last read: " + d.read_at + " · ";
       const confEl = document.createElement("span");

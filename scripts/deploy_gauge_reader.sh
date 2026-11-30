@@ -1,6 +1,6 @@
 #!/bin/bash
 # Deploys the Husum gauge reader (src/gauge_reader.py) as a Lambda on an
-# EventBridge schedule: every 10 minutes through the day, Pacific time.
+# EventBridge schedule: every 10 minutes, day and night.
 #
 # Why not the GitHub workflow alone: GitHub fired the daily 10 AM run between
 # 2:22 PM and 7:41 PM (4 to 10 hours late) every day of November 2026, so the
@@ -25,7 +25,7 @@ FUNCTION_NAME="gorgegauge-gauge-reader"
 ROLE_NAME="gorgegauge-gauge-reader-role"
 SCHED_ROLE_NAME="gorgegauge-gauge-reader-scheduler-role"
 SCHEDULE_NAME="gorgegauge-gauge-reader-every-10-min"
-SCHEDULE_CRON="cron(4/10 6-19 ? * * *)"
+SCHEDULE_CRON="cron(4/10 * ? * * *)"     # all night too since 2026-11-30: the 9:24 PM photo used to wait for 6 AM
 SCHEDULE_TZ="America/Los_Angeles"
 SOURCE_BUCKET="gorgewhitewater"
 SOURCE_PREFIX="tactacam/Husum/"
@@ -98,6 +98,8 @@ aws iam put-role-policy --role-name "$ROLE_NAME" --policy-name GaugeReaderAccess
       "Resource": [
         "arn:aws:s3:::${SITE_BUCKET}/husumGauge.json",
         "arn:aws:s3:::${SITE_BUCKET}/husumGaugeHistory.json",
+        "arn:aws:s3:::${SITE_BUCKET}/husumReader.json",
+        "arn:aws:s3:::${SITE_BUCKET}/husumByEye.json",
         "arn:aws:s3:::${SITE_BUCKET}/husumIndex.json",
         "arn:aws:s3:::${SITE_BUCKET}/husum-preview.jpg",
         "arn:aws:s3:::${SITE_BUCKET}/gauge/*"

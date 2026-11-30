@@ -31,7 +31,7 @@ import random
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-2")
@@ -474,6 +474,27 @@ class TheWayBackDown(unittest.TestCase):
         self.assertEqual(r["confidence"], "medium")
         self.assertIn("mirror image", r["notes"])
 
+    def test_the_afternoon_it_swung(self):
+        # 2026-11-29, 11:35 to 14:16, and the next morning: a ripple on the
+        # water, the mirror image of the "2" dim and running on down the
+        # column. Read that day as 2.00 (four, at high confidence), 1.52,
+        # 1.44, 1.52 and 1.68; the river was near 1.70 throughout (infrared
+        # photos at 15:41 and 15:59 read 1.70 and 1.68 from the rock).
+        afternoon = ("66-4-11292026113547-V-SYFW00358", "66-4-11292026115529-V-SYFW00360",
+                     "66-4-11292026121653-OD-SYFW00362", "65-4-11292026122835-V-SYFW00363",
+                     "66-4-11292026133215-V-SYFW00365", "66-4-11292026133318-V-SYFW00367",
+                     "65-4-11292026134420-V-SYFW00369", "65-4-11292026141654-OD-SYFW00371")
+        read = []
+        for name in afternoon:
+            with self.subTest(photo=name):
+                r = g.read_one(frame(f"{TRUSS}-{name}.jpg"), TRUSS)
+                self.assertAlmostEqual(r["level"], 1.70, delta=0.07)
+                self.assertEqual(r["confidence"], "medium")
+                read.append(r["level"])
+        self.assertLessEqual(max(read) - min(read), 0.1, "one river, one afternoon")
+        r = g.read_one(frame(f"{TRUSS}-61-3-11302026082214-OD-SYFW00379.jpg"), TRUSS)
+        self.assertAlmostEqual(r["level"], 1.78, delta=0.06)       # the flow was up 12%
+
     def test_flat_water_under_the_2_at_other_levels(self):
         img, cal = registered(CLEAR)
         for level in (1.75, 1.8, 1.85, 1.9):
@@ -490,14 +511,25 @@ class TheWayBackDown(unittest.TestCase):
                 self.assertAlmostEqual(r["level"], level, delta=0.1)
 
     def test_dark_water_under_the_wet_board(self):
-        # No mirror image: the photo's own dark water, moved up under the "2".
+        # No mirror image at all: open water from beside the staff, which
+        # shows no board in it, under the "2". (The photo's own water from
+        # under the staff will not do: it starts with a dark strip and then
+        # the staff's reflection, which is a mirror by another name.) No
+        # real photo has shown this, so whatever is read is low confidence.
         img, cal = wet_above(WET)
         surface = int(g.read_one(frame(WET), TRUSS)["pixel_waterline_y"])
+        x0, x1 = cal["staff_x"]
         for level in (1.6, 1.7, 1.8):
             with self.subTest(level=level):
-                r = g.read_one(water_moved_up(img, cal, surface, level), TRUSS)
+                out = img.copy()
+                top = int(round(cal["a"] + cal["b"] * level))
+                W, H = out.size
+                open_water = img.crop((x0 - 110, surface + 4, x0 - 30, H - 20))
+                for x in range(x0 - 40, x1 + 40, 80):
+                    out.paste(open_water.crop((0, 0, 80, min(open_water.height, H - 20 - top))), (x, top))
+                r = g.read_one(png(out), TRUSS)
                 self.assertAlmostEqual(r["level"], level, delta=0.1)
-                self.assertNotEqual(r["confidence"], "high")
+                self.assertEqual(r["confidence"], "low")
 
     def test_water_at_the_foot_of_the_2_is_left_there(self):
         for name, level, tol, shows in READ_BY_EYE[:6]:          # 2026-11-27, the river at the "2"
@@ -651,6 +683,26 @@ class Infrared(unittest.TestCase):
         self.assertAlmostEqual(r["level"], 1.75, delta=0.1)
         self.assertEqual(r["confidence"], "low")
         self.assertNotEqual(r["wall_used"], "estimate")
+
+    def test_the_numerals_vouch_for_the_number(self):
+        # The same photo, apart from the rule that keeps the wall out of
+        # infrared: 6.3 ft is refused, flow or no flow, because the "2" to
+        # the "5" stand on the board in plain sight under it.
+        img, cal = registered(RAIN)
+        self.assertEqual(g.numerals_standing(frame(RAIN), cal), [2, 3, 4, 5])
+        self.assertEqual(g.numerals_veto(frame(RAIN), cal, 6.27), [2, 3, 4, 5])
+        self.assertEqual(g.numerals_veto(frame(RAIN), cal, 1.68), [])
+        self.assertEqual(g.numerals_veto(frame(RAIN), cal, 2.2), [], "numerals above it: those below may be mirrored")
+        # And over the top of the board, where the wall alone is asked.
+        self.assertEqual(g.numerals_veto(frame(RAIN), cal, 8.0), [2, 3, 4, 5])
+
+    def test_no_numeral_speaks_against_a_reading_that_was_right(self):
+        for name, level, tol, shows in READ_BY_EYE:
+            if not name.startswith(TRUSS):
+                continue
+            with self.subTest(photo=name[16:]):
+                img, cal = registered(name)
+                self.assertEqual(g.numerals_veto(frame(name), cal, level + tol), [])
 
     def test_no_infrared_frame_takes_its_level_from_the_wall_alone(self):
         keep = g.infrared_surface
@@ -814,16 +866,61 @@ class Plausibility(unittest.TestCase):
         prev = baseline(1.1, 508.0, "11262026092337")
         doubt = g.check_plausibility(1.9, at("11262026105931"), 514.0, prev, [])
         self.assertIsNotNone(doubt)
-        self.assertEqual(doubt["rule"], "flow")
+        self.assertEqual(doubt["rule"], "steady")
+        with_track_off = g.TRACK_FLOW
+        g.TRACK_FLOW = 0.0
+        try:
+            self.assertEqual(g.check_plausibility(1.9, at("11262026105931"), 514.0, prev, [])["rule"], "flow")
+        finally:
+            g.TRACK_FLOW = with_track_off
 
     def test_a_foot_in_an_hour_is_held_whatever_the_flow_says(self):
         prev = baseline(1.5, 600.0, "11262026120000")
         doubt = g.check_plausibility(2.6, at("11262026123000"), 900.0, prev, [])
         self.assertEqual(doubt["rule"], "rate")
 
-    def test_small_steps_pass(self):
+    def test_small_steps_pass_when_the_flow_has_moved(self):
         prev = baseline(1.1, 508.0, "11262026092337")
-        self.assertIsNone(g.check_plausibility(1.5, at("11262026105931"), 514.0, prev, []))
+        self.assertIsNone(g.check_plausibility(1.5, at("11262026105931"), 560.0, prev, []))
+        self.assertIsNone(g.check_plausibility(1.2, at("11262026105931"), 514.0, prev, []))
+
+    def test_the_afternoon_of_2026_11_29(self):
+        # 1.8 ft at 667 cfs at 10:06. Then, flow within 3% all afternoon,
+        # the photos read 2.0, 1.5, 2.0, 1.8, 1.7 and the page showed each.
+        prev = baseline(1.8, 667.0, "11292026092440")
+        for level, cfs in ((2.0, 660.0), (1.5, 653.0), (1.44, 653.0), (2.0, 646.0)):
+            with self.subTest(level=level):
+                doubt = g.check_plausibility(level, at("11292026121653"), cfs, prev, [])
+                self.assertEqual(doubt["rule"], "steady")
+        for level, cfs in ((1.7, 653.0), (1.68, 646.0), (1.74, 667.0), (1.85, 660.0)):
+            with self.subTest(level=level):
+                self.assertIsNone(g.check_plausibility(level, at("11292026141654"), cfs, prev, []))
+
+    def test_photos_that_agree_move_a_steady_river(self):
+        # The baseline is the wrong one: two photos an hour apart say so.
+        prev = baseline(2.0, 667.0, "11292026092440")
+        one = {"photos": 1, "hours": 0.0, "spread": 0.0}
+        quick = {"photos": 3, "hours": 0.5, "spread": 0.08}
+        apart = {"photos": 2, "hours": 1.2, "spread": 0.05}
+        split = {"photos": 5, "hours": 2.7, "spread": 0.56}
+        for support in (None, one, quick, split):
+            self.assertEqual(g.check_plausibility(1.7, at("11292026133215"), 653.0, prev, [], support=support)["rule"],
+                             "steady")
+        self.assertIsNone(g.check_plausibility(1.7, at("11292026133215"), 653.0, prev, [], support=apart))
+        # ... but not past the rules that stop the impossible.
+        self.assertEqual(g.check_plausibility(6.3, at("11292026133215"), 653.0, prev, [], support=apart)["rule"],
+                         "rating")
+
+    def test_the_track_follows_the_flow(self):
+        # 1.7 ft at 653 cfs; the next morning the flow is up 12% and the
+        # photo reads 1.78. Up 4%, the line gives +0.06 ft: 1.9 is on the
+        # track, 2.0 is not.
+        prev = baseline(1.7, 653.0, "11292026160304")
+        self.assertIsNone(g.check_plausibility(1.78, at("11302026082214"), 733.0, prev, []))
+        self.assertIsNone(g.check_plausibility(1.9, at("11292026212429"), 680.0, prev, []))
+        self.assertEqual(g.check_plausibility(2.0, at("11292026212429"), 680.0, prev, [])["rule"], "steady")
+        # A baseline from more than half a day back has no track to hold to.
+        self.assertIsNone(g.check_plausibility(2.0, at("11302026082214"), 680.0, prev, []))
 
     def test_a_storm_rise_the_flow_confirms_passes(self):
         # Overnight: 1.1 ft at 508 cfs, 2.5 ft the next morning at 1,050.
@@ -1073,6 +1170,85 @@ class WholeRun(unittest.TestCase):
         self.assertEqual(page["level"], 1.7)
         self.assertEqual(page["newest_image_stamp"], "11292026092440")
 
+    def test_a_run_with_no_answer_from_usgs_uses_the_flow_it_kept(self):
+        self.photo("11292026160304", 1.7)
+        self.assertEqual(g.main(), "published")
+        now = datetime(2026, 11, 30, 7, 44, tzinfo=g.PACIFIC)
+        g._RUN.update(usgs={"usgs_cfs": 733.0})
+        pulse = g.write_pulse("unchanged", now=now - timedelta(minutes=10))
+        self.assertEqual(pulse["flow"]["cfs"], 733.0)
+        # 7:44 on 2026-11-30: USGS does not answer and the photo reads 6.3.
+        self.cfs = None
+        self.assertEqual(g.kept_flow(now)["cfs"], 733.0)
+        self.assertIsNone(g.kept_flow(now + timedelta(hours=4)), "a flow from hours back judges nothing")
+        self.photo("11292026212429", 6.27)
+        keep = g.kept_flow
+        g.kept_flow = lambda now_=None: keep(now)
+        try:
+            self.assertEqual(g.main(), "held")
+        finally:
+            g.kept_flow = keep
+        self.assertEqual(self.page()["level"], 1.7)
+        self.assertEqual(self.page()["unread"]["rule"], "rating", "judged against the kept flow, not for want of one")
+
+    def test_the_pulse_says_what_is_wrong(self):
+        for day, battery in (("24", 100), ("25", 94), ("26", 88), ("27", 82), ("28", 76), ("29", 70)):
+            key = f"{g.SOURCE_PREFIX}{TRUSS}-{battery}-4-11{day}2026092400-C-SYFW{len(self.s3.images) + 300:05d}.jpg"
+            self.s3.images.append(key)
+            self.levels[key] = 1.7
+        g.main()
+        g._RUN["keys"] = list(self.s3.images)
+        quiet = g.write_pulse("published", now=datetime(2026, 11, 29, 10, 0, tzinfo=g.PACIFIC))
+        self.assertEqual(quiet["problems"], [])
+        self.assertEqual(quiet["camera"]["battery_pct"], 70)
+        self.assertAlmostEqual(quiet["camera"]["battery_per_day"], -6.0, delta=0.2)
+        self.assertAlmostEqual(quiet["camera"]["days_left"], 10.0, delta=0.5)
+        self.assertEqual(json.loads(self.s3.out[g.HEALTH_KEY])["outcome"], "published")
+        # A day and a half later: no photo since, and USGS quiet all that time.
+        g._RUN.pop("usgs", None)
+        self.cfs = None
+        late = g.write_pulse(None, now=datetime(2026, 11, 30, 22, 0, tzinfo=g.PACIFIC))
+        said = " | ".join(late["problems"])
+        self.assertIn("no photo for 37 hours", said)
+        self.assertIn("USGS has given no flow", said)
+        failed = g.write_pulse(None, error="RuntimeError: boom", now=datetime(2026, 11, 29, 10, 0, tzinfo=g.PACIFIC))
+        self.assertIn("the reader failed: RuntimeError: boom", failed["problems"])
+        self.assertEqual(failed["outcome"], "error")
+
+    def test_a_low_battery_is_a_problem_before_it_is_flat(self):
+        for day, battery in (("24", 60), ("25", 52), ("26", 44), ("27", 36), ("28", 28)):
+            self.s3.images.append(f"{g.SOURCE_PREFIX}{TRUSS}-{battery}-4-11{day}2026092400-C-SYFW00{day}0.jpg")
+        cam = g.camera_battery(self.s3.images)
+        self.assertEqual((cam["battery_pct"], cam["signal"]), (28, 4))
+        self.assertAlmostEqual(cam["days_left"], 2.25, delta=0.3)
+        self.assertEqual(g.camera_battery(["tactacam/Husum/odd-name.jpg"]), {})
+
+    def test_a_number_set_by_hand(self):
+        # "the gauge is at 1.75 change now" (2026-11-30, with 6.3 on the page).
+        self.cfs = 653.0
+        self.photo("11292026160304", 1.7)
+        g.main()
+        page = dict(self.page(), level=6.3, confidence="low", unread={"kind": "held"})
+        self.s3.out[g.OUTPUT_KEY] = json.dumps(page).encode()
+        self.cfs = 733.0
+        g.set_by_hand(1.75, note="from the 9:24 PM photo")
+        page = self.page()
+        self.assertEqual((page["level"], page["confidence"]), (1.8, "high"))
+        self.assertEqual((page["baseline_level"], page["baseline_cfs"]), (1.75, 733.0))
+        self.assertNotIn("unread", page)
+        self.assertEqual(page["newest_image_stamp"], "11292026160304", "the photo it was read from stays read")
+        by_eye = json.loads(self.s3.out[g.BY_EYE_KEY])
+        self.assertEqual((by_eye[-1]["level"], by_eye[-1]["reader_said"], by_eye[-1]["stamp"]),
+                         (1.75, 6.3, "11292026160304"))
+        self.assertTrue(self.history()[-1]["by_hand"])
+        self.assertIsNone(g.main(), "nothing new to read: the number stays")
+        # The next photo is judged against what a person saw.
+        self.photo("11292026212429", 2.3)
+        self.assertEqual(g.main(), "held")
+        self.assertEqual(self.page()["level"], 1.8)
+        with self.assertRaises(ValueError):
+            g.set_by_hand(40)
+
     def test_the_lambda_takes_that_request_in_its_event(self):
         # main() is stubbed and returns None, so the handler does not go on
         # to rebuild the photo index: that writes to the real bucket.
@@ -1190,10 +1366,26 @@ class WholeRun(unittest.TestCase):
         self.cfs = 860.0
         self.photo("11282026051228", 2.0)                  # three hours before the next
         g.main()
-        self.photo("11282026081238", 2.2)
+        self.photo("11282026081238", 2.12)
         g.main()
-        self.assertEqual(self.page()["level"], 2.2)
+        self.assertEqual(self.page()["level"], 2.1)
         self.assertEqual(self.page()["images_read"], 1)
+
+    def test_a_steady_river_does_not_swing(self):
+        # 2026-11-29 as it was read that day: 1.8 ft on the page at 10:06,
+        # then single photos at 2.0 and 1.5 with the flow within 3%.
+        self.cfs = 667.0
+        self.photo("11292026092440", 1.78)
+        self.assertEqual(g.main(), "published")
+        self.cfs = 660.0
+        self.photo("11292026133215", 2.0)                  # four hours on: nothing earlier to steady it
+        self.assertEqual(g.main(), "held")
+        self.assertEqual(self.page()["level"], 1.8)
+        self.assertEqual(self.page()["unread"]["rule"], "steady")
+        self.photo("11292026141654", 1.68)                 # 2.0 and 1.68 together: 1.84, on the track
+        self.assertEqual(g.main(), "published")
+        self.assertEqual(self.page()["level"], 1.8)
+        self.assertIsNone(self.page().get("unread"))
 
     def test_stale_frames_do_not_vote(self):
         # A late run with a whole day of photos: only the last three hours count.
