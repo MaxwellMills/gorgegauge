@@ -158,12 +158,22 @@ Revised 2026-11-29, after the first photo taken in full dark:
     board, which is lit down to the water and black from there (THE ROCK
     GOES DARK). All four infrared photos of this staff read within 0.05 ft
     of what they show.
+
+  * The river on its way back down. With the board still dark from the
+    flood, the foot of the "2" was taken for the water: 2.00 on the page
+    with a quarter foot of wet board showing under the numeral. A reading
+    on a numeral's foot mark now looks under it for that board (A WHOLE
+    NUMERAL WITH WET BOARD UNDER IT).
+
+  * A photo already published can be read again by the reader that has
+    just been deployed: invoke the Lambda with {"reread": true}.
 """
 
 import os
 import re
 import math
 import json
+import time
 import base64
 import logging
 import statistics
@@ -203,11 +213,13 @@ HISTORY_SAMPLES = int(os.environ.get("HISTORY_SAMPLES", "150"))
 
 # Independent cross-check: USGS White Salmon River nr Underwood, WA.
 USGS_SITE      = os.environ.get("USGS_SITE", "14123500")
+USGS_TRIES     = int(os.environ.get("USGS_TRIES", "3"))
 
 DRY_RUN = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
 
 # Ignore the previous run's cutoff and read the newest IMAGE_COUNT exposures
-# regardless. For re-reading after a reader change, not for daily use.
+# regardless. For re-reading after a reader change, not for daily use. The
+# Lambda takes the same as {"reread": true} in its event, for one run.
 REREAD = os.environ.get("REREAD", "").strip().lower() in ("1", "true", "yes", "on")
 
 PUBLIC_IMAGE_BASE = os.environ.get(
@@ -2151,6 +2163,131 @@ def numeral_and_reflection(image_bytes, cal, min_y, max_y):
     return None
 
 
+# A WHOLE NUMERAL WITH WET BOARD UNDER IT (added 2026-11-29, after Max: "it
+# says 2.00 and the pic doesn't back that up"). The morning after the storm
+# the river had dropped to about 1.75 ft and the board was still dark from
+# under the "3" down. The "2" stood whole in it with a quarter foot of wet
+# board under its foot, and the reader said 2.00 at 9:24: wet board is as
+# dark as water to the whiteness profile, so the bottom edge of the paint is
+# a full step with "water" under it, and the numeral's reflection further
+# down is the "brightening under the surface" that confirms it. The one rule
+# that looks under such a step for more board (on_band_edge) stands down
+# when the board above the "2" is wet, because on 2026-11-27 that meant the
+# river was AT the "2". It does not mean that on the way back down, and the
+# page would have said 2.0 for as long as the board stayed dark.
+#
+# What the photo shows under the foot of the "2" is eleven rows of tan board,
+# a dark bar three rows deep, and then a bright run the width of the board
+# and a little longer than a numeral. The flat water mirrors the staff, as
+# it did on the morning of the 28th: the tan stretch is board and then the
+# same board upside down, the bright run is the "2" upside down, and the
+# surface is half way between the bottom edge of the paint and the top edge
+# of its mirror image, 1.74 ft. (The dark bar is not the waterline. Taking
+# it for one puts the river at 1.56, a quarter foot down in 2.5 hours on a
+# flow that fell 2%; the infrared photo of 6:52 had it at 1.82.)
+#
+# So, for a reading that sits on a numeral's foot mark:
+#
+#   * the numeral must stand out from the board above it and, by a third of
+#     its own whiteness, from what is under it (a dry white board ending on
+#     dark water does only the second; the sunlit part of a dry board over
+#     its shaded part, mirrored, does neither well enough), its paint must
+#     end within two rows of the mark, and the CLEAR_GAP_ROWS rows under
+#     that must be dark. In the six photos of 2026-11-27, river at the foot
+#     of the "2", the reflection starts within three rows or is too faint
+#     to count.
+#   * then the first bright row further down starts a run at least 0.6 of a
+#     numeral long: the mirror image. The surface is the middle of the gap.
+#   * with no mirror image (dark water), the board's own end is looked for
+#     the way it is under the band edge (_board_end_below): a drop into the
+#     darkest stretch of the column with board all the way down to it.
+#
+# One photo is what the mirror rule rests on, and none the second; the
+# synthetic frames in the tests are the rest. Each new photo of a whole
+# numeral over wet board should be looked at and added to READ_BY_EYE.
+CLEAR_FOOT_FT = (0.10, 0.06)    # a reading this far under / over a foot mark is on it
+CLEAR_GAP_ROWS = 4              # dark rows under the paint before anything else counts
+CLEAR_WET = 0.35                # wet board under the foot is darker than the paint by this fraction of the paint
+CLEAR_DARK = 0.35               # "dark": this far from the board under the foot to the numeral, at most
+CLEAR_IMAGE = 0.50              # the mirror image is at least this far up the same scale
+CLEAR_REACH_FT = 0.8            # how far under the foot mark the surface is looked for
+
+
+def under_a_whole_numeral(image_bytes, cal, px_y):
+    """
+    px_y is a reading on a numeral's foot mark. If that numeral stands clear
+    of the water with wet board under it, where the surface is: {"y" (frame
+    row), "foot", "how" ("mirror" or "board"), "rows" (of board showing
+    under the foot)}. None when the reading is not on a foot mark, no
+    numeral shows there, or nothing under it says the water is lower. cal
+    must be registered. See the notes above.
+    """
+    from io import BytesIO
+    from PIL import Image
+
+    if not cal or not cal.get("staff_x") or cal.get("staff_top_y") is None:
+        return None
+    level = level_at(cal, px_y)
+    foot = int(round(level))
+    if not (cal["lowest_mark"] <= foot <= cal["highest_mark"]):
+        return None
+    if not (-CLEAR_FOOT_FT[0] <= level - foot <= CLEAR_FOOT_FT[1]):
+        return None
+    img = Image.open(BytesIO(image_bytes)).convert("RGB")
+    W, H = img.size
+    x0, x1 = cal["staff_x"]
+    p = img.load()
+    y_top = max(0, cal["staff_top_y"])
+    y_bot = min(H, cal["scan_bottom_y"] or H)
+    if y_bot - y_top < 30:
+        return None
+    white = [sum(_whiteness(p[x, y]) for x in range(x0, x1)) / float(x1 - x0) for y in range(y_top, y_bot)]
+    value = [sum(max(p[x, y]) for x in range(x0, x1)) / float(x1 - x0) for y in range(y_top, y_bot)]
+    n = len(white)
+    ppf = cal["px_per_ft"]
+    tall = max(4, int(round(NUMERAL_TALL_FT * ppf)))
+    reach = int(round(CLEAR_REACH_FT * ppf))
+    yn = int(math.floor(cal["a"] + cal["b"] * foot - 0.5)) - y_top     # the numeral's last row, as an index
+    if yn - 2 * tall + 1 < 0 or yn + 2 * reach + 4 >= n:
+        return None
+    bright = sum(sorted(white[yn - tall + 1:yn - tall // 2 + 1], reverse=True)[:3]) / 3.0
+    above = statistics.median(white[yn - 2 * tall + 1:yn - tall - 1])      # board between it and the numeral above
+    under = statistics.median(white[yn + 2:yn + 2 + CLEAR_GAP_ROWS])
+    if bright - above < MIRROR_CONTRAST or bright - under < max(MIRROR_CONTRAST, CLEAR_WET * bright):
+        return None                         # a dry board (ending on water, or part in shade), or no numeral showing
+    paint = under + 0.6 * (bright - under)
+    last = next((y for y in range(yn + 2, yn - 3, -1) if white[y] >= paint), None)
+    if last is None:
+        return None                         # the paint does not end at the mark, give or take two rows
+    dark = under + CLEAR_DARK * (bright - under)
+    if max(white[last + 2:last + 2 + CLEAR_GAP_ROWS]) > dark:
+        return None                         # the paint runs into its reflection: the water is at the foot
+
+    # The mirror image: the first bright row under the gap, and a run from it.
+    image = under + CLEAR_IMAGE * (bright - under)
+    first = next((y for y in range(last + 2 + CLEAR_GAP_ROWS, min(n, last + 2 * reach + 1))
+                  if white[y] >= image), None)
+    if first is not None:
+        end, miss = first, 0
+        for y in range(first + 1, min(n, first + 2 * tall + 5)):
+            if white[y] >= image:
+                end, miss = y, 0
+            else:
+                miss += 1
+                if miss >= 3:
+                    break
+        run = end - first + 1
+        if 0.6 * tall <= run <= 2 * tall + 3:
+            gap = first - last - 1
+            return {"y": y_top + (last + first) / 2.0, "foot": foot, "how": "mirror", "rows": gap / 2.0}
+
+    # No mirror image: dark water under the end of the board.
+    found = _board_end_below(value, last + 1, ppf)
+    if found is not None and found[0] - last - 1 >= CLEAR_GAP_ROWS:
+        return {"y": y_top + float(found[0]), "foot": foot, "how": "board", "rows": float(found[0] - last - 1)}
+    return None
+
+
 # INFRARED WITH ONLY THE STAFF TO GO ON (added 2026-11-28). At dusk, at
 # first light and in the dark the camera shoots in infrared, and in infrared
 # the board's reflection is nearly as bright as the board with no dark line
@@ -2398,6 +2535,25 @@ def _read_staff(image_bytes, cal, frame):
             else:
                 wall_used = "agrees"
             px_y, px_q, px_detail, flags = y3, q3, d3, f3
+        elif infrared:
+            # NEVER THE WALL ALONE IN INFRARED (added 2026-11-30). The wall
+            # is compared with its daylight self. On 2026-11-29 21:24, rain
+            # in the flash and a bright blur over the rock right of the
+            # staff, it "went under water" at 6.3 ft with the river at 1.7
+            # and nothing on the staff to agree with it, and the page said
+            # 6.3. With a step on the staff inside the stretch the wall
+            # names, the wall is believed (above); without one, what is left
+            # is the staff's own column, which in infrared can run into its
+            # reflection: a low-confidence reading.
+            if px_y is not None:
+                log.info("    infrared: the wall beside the staff seems to go under water between "
+                         "%.2f and %.2f ft, but the staff shows no step there and the rock beside "
+                         "it shows no surface — keeping the staff's own column, %s, at low confidence",
+                         level_at(cal, top_y), level_at(cal, bottom_y), first)
+                px_q = min(px_q, 0.25)
+                px_detail = (f"{px_detail}; infrared with the rock beside the staff unreadable "
+                             f"(rain or glare in the flash): the staff's own column alone")
+                wall_used = "infrared"
         elif px_y is None or not (top_y <= px_y <= bottom_y):
             log.info("    staff read %s, but the wall beside it goes under water between %.2f and "
                      "%.2f ft and the staff shows no step there — taking the level from the wall",
@@ -2438,6 +2594,29 @@ def _read_staff(image_bytes, cal, frame):
         else:
             raise ValueError(f"the staff reads {claimed:.2f} ft where the wall beside it is dry "
                              f"(to {dry_level:.2f} ft or lower), and shows no surface below that")
+
+    # A step on a numeral's foot mark is where its paint ends. With wet
+    # board under it the water is lower: see A WHOLE NUMERAL WITH WET BOARD
+    # UNDER IT.
+    if not infrared and not (flags.get("wall") or flags.get("mirror") or flags.get("band")):
+        clear = under_a_whole_numeral(image_bytes, cal, px_y)
+        if clear is not None and wall is not None and not wall["to_limit"] \
+                and clear["y"] > wall["dry_to_y"] + WALL_REACH_FT * cal["px_per_ft"]:
+            clear = None            # further under the dry wall than a surface is believed
+        if clear is not None:
+            claimed = level_at(cal, px_y)
+            log.info("    staff read %.2f ft, the foot of the %d, but that numeral stands clear of the water "
+                     "with %.1f rows of wet board under it (%s): %.2f ft", claimed, clear["foot"],
+                     clear["rows"], clear["how"], level_at(cal, clear["y"]))
+            px_y, px_q = clear["y"], 0.30
+            if clear["how"] == "mirror":
+                px_detail = (f"the {clear['foot']} ft numeral stands whole over wet board and its mirror image; "
+                             f"the surface is half way between them (the step at its foot read {claimed:.2f} ft)")
+            else:
+                px_detail = (f"the {clear['foot']} ft numeral stands whole over wet board that ends on dark "
+                             f"water (the step at its foot read {claimed:.2f} ft)")
+            flags = {"reflection": clear["how"] == "mirror", "band": False, "under_band": True, "clear": True}
+            wall_used = wall_used or "clear"
 
     px_level = level_at(cal, px_y)
     if not (floor <= px_level <= ceiling):
@@ -2889,25 +3068,30 @@ def fetch_usgs():
     staff reading — it is the independent signal that makes a stuck value
     detectable after the fact.
     """
-    out = {}
-    try:
-        url = ("https://waterservices.usgs.gov/nwis/iv/"
-               f"?sites={USGS_SITE}&parameterCd=00060,00065&period=PT6H&format=json")
-        data = requests.get(url, timeout=20).json()
-        for series in data["value"]["timeSeries"]:
-            code = series["variable"]["variableCode"][0]["value"]
-            values = series["values"][0]["value"]
-            if not values:
-                continue
-            v = float(values[-1]["value"])
-            if v <= -999:
-                continue
-            if code == "00060":
-                out["usgs_cfs"] = v
-            elif code == "00065":
-                out["usgs_stage_ft"] = v
-    except Exception as e:
-        log.warning("USGS cross-check unavailable: %s", e)
+    url = ("https://waterservices.usgs.gov/nwis/iv/"
+           f"?sites={USGS_SITE}&parameterCd=00060,00065&period=PT6H&format=json")
+    for attempt in range(USGS_TRIES):       # one bad answer must not cost the run its flow
+        out = {}
+        try:
+            data = requests.get(url, timeout=20).json()
+            for series in data["value"]["timeSeries"]:
+                code = series["variable"]["variableCode"][0]["value"]
+                values = series["values"][0]["value"]
+                if not values:
+                    continue
+                v = float(values[-1]["value"])
+                if v <= -999:
+                    continue
+                if code == "00060":
+                    out["usgs_cfs"] = v
+                elif code == "00065":
+                    out["usgs_stage_ft"] = v
+            if out.get("usgs_cfs"):
+                return out
+        except Exception as e:
+            log.warning("USGS cross-check unavailable (try %d of %d): %s", attempt + 1, USGS_TRIES, e)
+        if attempt + 1 < USGS_TRIES:
+            time.sleep(2)
     return out
 
 
@@ -3385,9 +3569,35 @@ def check_plausibility(level, photo_ts, cfs, previous, history=None):
                        "why": (f"{level:.1f} ft at {cfs:.0f} cfs, where a year of photos puts the staff "
                                f"near {usual_here:.1f} ft: {off:+.1f} ft is further than the river strays")}
 
+    elif cfs and verdict is None:
+        # Off either end of the line the staff is still bounded on one side:
+        # below the lowest flow in it the staff reads no higher than it did
+        # there, above the highest no lower. Without this a flow outside the
+        # line left only the rate and direction rules, which a slow enough
+        # misread passes (added 2026-11-30).
+        (lo_q, lo_l), (hi_q, hi_l) = RATING_CURVE[0], RATING_CURVE[-1]
+        if cfs < lo_q and float(level) > lo_l + RATING_ABOVE_FT:
+            verdict = {"rule": "rating", "expected": lo_l,
+                       "why": (f"{level:.1f} ft at {cfs:.0f} cfs, when the staff reads {lo_l:.1f} ft at "
+                               f"{lo_q:.0f} cfs and less below that")}
+        elif cfs > hi_q and float(level) < hi_l - (RATING_BELOW_FT + RATING_SPARSE_EXTRA_FT):
+            verdict = {"rule": "rating", "expected": hi_l,
+                       "why": (f"{level:.1f} ft at {cfs:.0f} cfs, when the staff reads {hi_l:.1f} ft at "
+                               f"{hi_q:.0f} cfs and more above that")}
+
     if verdict is None:
         if not comparable:
-            return None                     # nothing comparable to judge against
+            # Nothing comparable to judge against. With a flow the line above
+            # has judged it; with none, it does not move the page's number
+            # far: see NO FLOW, NO JUMP below.
+            shown = previous.get("level")
+            if cfs or shown is None or abs(float(level) - float(shown)) <= JUMP_FT:
+                return None
+            return {"rule": "noflow", "level": level, "baseline_level": None, "hours": None,
+                    "jump": round(float(level) - float(shown), 2),
+                    "why": (f"{level:.1f} ft is {float(level) - float(shown):+.2f} ft from the number on "
+                            f"the page ({float(shown):.1f} ft), read by another version of this reader, "
+                            f"and USGS gave no flow this run to check it against")}
         jump = float(level) - float(base_level)
         if abs(jump) <= JUMP_FT:
             return None
@@ -3403,6 +3613,17 @@ def check_plausibility(level, photo_ts, cfs, previous, history=None):
                                f"({float(base_level):.1f} ft) {hours:.1f} h earlier: "
                                f"{abs(jump) / hours:.1f} ft an hour, and the river does not move "
                                f"more than {MAX_RATE_FT_PER_H:g}")}
+    if verdict is None and comparable and not cfs:
+        # NO FLOW, NO JUMP (added 2026-11-30). The 6.3 ft of 2026-11-29 21:24
+        # was refused ten runs running against the flow; on the eleventh the
+        # USGS request failed, the two rules that need a flow were skipped,
+        # and the rate rule alone (4.6 ft in 5.4 h) let it onto the page.
+        # A jump is only believed with the flow behind it: without one this
+        # run, it waits for the next.
+        verdict = {"rule": "noflow",
+                   "why": (f"{level:.1f} ft is {jump:+.2f} ft from the last trusted reading "
+                           f"({float(base_level):.1f} ft) and USGS gave no flow this run to check "
+                           f"it against")}
     if verdict is None and comparable and cfs and base_cfs:
         flow_change = cfs / base_cfs - 1.0
         need = JUMP_FLOW_FRACTION
@@ -3479,7 +3700,7 @@ def flag_unread(previous, window, reason, held=None):
 
 # -- Entry point --------------------------------------------------------------
 
-def main():
+def main(reread=False):
     """
     One run. Returns "published" when a new reading was written, "unread"
     when new photos were found but none could be read, "held" when they
@@ -3499,8 +3720,8 @@ def main():
 
     previous = read_previous()
     prev_stamp = previous.get("newest_image_stamp")
-    if REREAD and prev_stamp:
-        log.info("REREAD is set — ignoring previous cutoff %s", prev_stamp)
+    if (REREAD or reread) and prev_stamp:
+        log.info("Reading again — ignoring previous cutoff %s", prev_stamp)
         prev_stamp = None
 
     window = select_window(keys, prev_stamp, IMAGE_COUNT)
@@ -3658,11 +3879,13 @@ def handler(event=None, context=None):
     AWS Lambda entry point (scripts/deploy_gauge_reader.sh puts it on a
     schedule). A run with no new photo lists the bucket and stops; a run
     that published, or first found photos it could not read, also rebuilds
-    the date browser's index so the new photos are in it.
+    the date browser's index so the new photos are in it. {"reread": true}
+    in the event reads the newest photos again although they have been read:
+    for putting a reader fix on the page without waiting for the next photo.
     """
     if isinstance(event, dict) and event.get("selftest"):
         return selftest(event.get("key"))
-    outcome = main()
+    outcome = main(reread=bool(isinstance(event, dict) and event.get("reread")))
     if outcome:
         from src import build_index
         build_index.main()

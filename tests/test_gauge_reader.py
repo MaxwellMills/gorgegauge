@@ -55,6 +55,8 @@ NIGHT = f"{TRUSS}-76-4-11282026071228-OD-SYFW00346.jpg"  # 2026-11-28 07:12, inf
 DARK = f"{TRUSS}-70-4-11282026212437-C-SYFW00355.jpg"    # 2026-11-28 21:24, infrared in full dark, water at the foot of the "2"
 DUSK = f"{TRUSS}-100-4-11242026160446-V-SYFW00279.jpg"   # 2026-11-24 16:04, infrared, river at 1.01 ft
 DAWN = f"{TRUSS}-100-4-11252026071931-OD-SYFW00282.jpg"  # 2026-11-25 07:19, infrared, the same river
+CLEAR = f"{TRUSS}-68-4-11292026092440-C-SYFW00357.jpg"   # 2026-11-29 09:24, the whole "2" over wet board, river back down to 1.74
+RAIN = f"{TRUSS}-64-3-11292026212429-C-SYFW00378.jpg"    # 2026-11-29 21:24, infrared in rain, a bright blur right of the staff, river at 1.7
 
 CACHE = os.path.join(tempfile.gettempdir(), "gorgegauge-test-frames")
 
@@ -248,6 +250,8 @@ READ_BY_EYE = [
     (DAWN, 1.01, 0.06, "infrared at first light, the same river (read 0.89)"),
     (f"{TRUSS}-69-4-11292026065233-OD-SYFW00356.jpg", 1.83, 0.08,
      "infrared at first light: the whole 2 and a strip of board under it (the deployed reader said 6.27 again)"),
+    (CLEAR, 1.74, 0.08, "daylight, 2.5 h later: the whole 2, a quarter foot of wet board under it, then both "
+                        "upside down in flat water (read 2.00, the foot of the 2; Max: the pic doesn't back that up)"),
 ]
 
 
@@ -404,6 +408,116 @@ class MirrorWater(unittest.TestCase):
             self.assertAlmostEqual(r["level"], level, delta=0.15)
 
 
+def wet_above(name):
+    """
+    The frame with the board between the "3" and the top of the "2" as dark
+    as its own wet band: how the flood of 2026-11-27/28 left the board, on a
+    photo from before it (so the river can be anywhere under the "2").
+    """
+    img, cal = registered(name)
+
+    def row(ft):
+        return int(round(cal["a"] + cal["b"] * ft))
+
+    x0, x1 = 540, 558
+    patch = img.crop((x0, row(1.90), x1, row(1.58)))
+    top, bottom = row(3.0), row(2.53)
+    img.paste(patch.resize((x1 - x0, bottom - top)), (x0, top))
+    return img, cal
+
+
+def foot_mirror(img, cal, level, gain=1.0):
+    """
+    Flat water at `level` ft for a foot: the foot of board and wall above it
+    again below it, upside down, at `gain` of its brightness, and the
+    frame's own water under that. (mirrored() turns the whole frame over,
+    dry white board and all, which no photo has shown.)
+    """
+    from PIL import ImageOps
+    img = img.copy()
+    s = int(round(cal["a"] + cal["b"] * level))
+    depth = int(round(cal["px_per_ft"]))
+    flip = ImageOps.flip(img.crop((0, s - depth, img.size[0], s)))
+    if gain != 1.0:
+        flip = flip.point(lambda v: int(v * gain))
+    img.paste(flip, (0, s))
+    return png(img)
+
+
+def water_moved_up(img, cal, surface, level):
+    """The image with its own water, from frame row `surface` down, moved up to `level` ft."""
+    top = int(round(cal["a"] + cal["b"] * level))
+    W, H = img.size
+    water = img.crop((0, surface, W, H - 20))
+    out = img.copy()
+    out.paste(water.crop((0, 0, W, min(water.height, H - 20 - top))), (0, top))
+    return png(out)
+
+
+def png(img):
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class TheWayBackDown(unittest.TestCase):
+    """
+    The morning after the storm, 2026-11-29: the river dropping under a board
+    still dark from the flood, the "2" whole with wet board under its foot.
+    The page said 2.00, the foot of the "2", and Max said the picture did
+    not back that up. It would have gone on saying it down to 1.5 ft.
+    """
+
+    def test_the_photo(self):
+        r = g.read_one(frame(CLEAR), TRUSS)
+        self.assertAlmostEqual(r["level"], 1.74, delta=0.08)
+        self.assertEqual(r["confidence"], "medium")
+        self.assertIn("mirror image", r["notes"])
+
+    def test_flat_water_under_the_2_at_other_levels(self):
+        img, cal = registered(CLEAR)
+        for level in (1.75, 1.8, 1.85, 1.9):
+            for gain in (1.0, 0.85, 0.7):
+                with self.subTest(level=level, gain=gain):
+                    r = g.read_one(foot_mirror(img, cal, level, gain), TRUSS)
+                    self.assertAlmostEqual(r["level"], level, delta=0.1)
+
+    def test_and_on_a_photo_with_more_board_to_show(self):
+        img, cal = wet_above(WET)
+        for level in (1.6, 1.7, 1.8, 1.9):
+            with self.subTest(level=level):
+                r = g.read_one(foot_mirror(img, cal, level, 0.85), TRUSS)
+                self.assertAlmostEqual(r["level"], level, delta=0.1)
+
+    def test_dark_water_under_the_wet_board(self):
+        # No mirror image: the photo's own dark water, moved up under the "2".
+        img, cal = wet_above(WET)
+        surface = int(g.read_one(frame(WET), TRUSS)["pixel_waterline_y"])
+        for level in (1.6, 1.7, 1.8):
+            with self.subTest(level=level):
+                r = g.read_one(water_moved_up(img, cal, surface, level), TRUSS)
+                self.assertAlmostEqual(r["level"], level, delta=0.1)
+                self.assertNotEqual(r["confidence"], "high")
+
+    def test_water_at_the_foot_of_the_2_is_left_there(self):
+        for name, level, tol, shows in READ_BY_EYE[:6]:          # 2026-11-27, the river at the "2"
+            with self.subTest(photo=name[16:]):
+                img, cal = registered(name)
+                self.assertIsNone(g.under_a_whole_numeral(frame(name), cal, cal["a"] + cal["b"] * 2.0))
+
+    def test_only_a_reading_on_a_foot_mark_is_looked_under(self):
+        img, cal = registered(CLEAR)
+        on_the_mark = cal["a"] + cal["b"] * 2.0
+        self.assertEqual(g.under_a_whole_numeral(frame(CLEAR), cal, on_the_mark)["how"], "mirror")
+        for level in (2.2, 1.8, 2.6):
+            with self.subTest(level=level):
+                self.assertIsNone(g.under_a_whole_numeral(frame(CLEAR), cal, cal["a"] + cal["b"] * level))
+
+    def test_a_dry_board_shows_no_numeral_to_look_under(self):
+        img, cal = registered(DRY)
+        self.assertIsNone(g.under_a_whole_numeral(frame(DRY), cal, cal["a"] + cal["b"] * 1.0))
+
+
 def moved(name, dx):
     """The frame as the camera would take it turned dx pixels: everything dx columns to the right."""
     img = Image.open(io.BytesIO(frame(name))).convert("RGB")
@@ -525,6 +639,30 @@ class Infrared(unittest.TestCase):
             r = g.read_one(frame(NIGHT), TRUSS)
             self.assertEqual(r["wall_used"], "bracket")
             self.assertNotEqual(r["confidence"], "low")
+        finally:
+            g.infrared_surface = keep
+
+    def test_rain_in_the_flash_and_the_wall_is_not_believed_alone(self):
+        # Published as 6.3 ft on 2026-11-30 (Max: "oh my goodness the gauge
+        # says 6.3 feet ... the gauge is at 1.75"). The rock right of the
+        # staff is under a bright blur, so the sides show nothing; the wall
+        # then "went under water" at 6.3 ft with no step on the staff there.
+        r = g.read_one(frame(RAIN), TRUSS)
+        self.assertAlmostEqual(r["level"], 1.75, delta=0.1)
+        self.assertEqual(r["confidence"], "low")
+        self.assertNotEqual(r["wall_used"], "estimate")
+
+    def test_no_infrared_frame_takes_its_level_from_the_wall_alone(self):
+        keep = g.infrared_surface
+        g.infrared_surface = lambda *a, **k: None
+        try:
+            for name in (RAIN, DARK, NIGHT, DUSK, DAWN):
+                with self.subTest(photo=name[16:]):
+                    try:
+                        r = g.read_one(frame(name), TRUSS)
+                    except ValueError:
+                        continue                    # unread is allowed; a number off the wall is not
+                    self.assertNotEqual(r["wall_used"], "estimate")
         finally:
             g.infrared_surface = keep
 
@@ -706,10 +844,44 @@ class Plausibility(unittest.TestCase):
         prev = baseline(1.1, 600.0, "11262026090000")
         self.assertIsNotNone(g.check_plausibility(1.9, at("11262026150000"), 420.0, prev, []))
 
-    def test_without_flow_only_the_rate_rule_applies(self):
+    def test_without_flow_a_jump_waits_for_one(self):
+        # Until 2026-11-30 only the rate rule applied without a flow, and a
+        # jump slow enough for it was published unchecked.
         prev = baseline(1.1, 508.0, "11262026090000")
-        self.assertIsNone(g.check_plausibility(1.9, at("11262026150000"), None, prev, []))
-        self.assertIsNotNone(g.check_plausibility(1.9, at("11262026093000"), None, prev, []))
+        for when in ("11262026150000", "11262026093000"):
+            doubt = g.check_plausibility(1.9, at(when), None, prev, [])
+            self.assertIsNotNone(doubt)
+        self.assertEqual(g.check_plausibility(1.9, at("11262026150000"), None, prev, [])["rule"], "noflow")
+        self.assertIsNone(g.check_plausibility(1.3, at("11262026150000"), None, prev, []))
+
+    def test_without_flow_or_a_baseline_the_page_still_does_not_jump(self):
+        prev = baseline(1.7, 653.0, "11292026160304", version=g.READER_VERSION - 1)
+        photo = at("11292026212429")
+        self.assertEqual(g.check_plausibility(6.3, photo, None, prev, [])["rule"], "noflow")
+        self.assertIsNone(g.check_plausibility(1.9, photo, None, prev, []))
+        self.assertIsNone(g.check_plausibility(2.4, photo, 1000.0, prev, []))
+
+    def test_a_flow_off_the_end_of_the_line_still_bounds_the_staff(self):
+        # 300 cfs is below every flow in RATING_CURVE and 4,000 above them
+        # all: the staff reads about 1 ft or less at the one and over 5 ft at
+        # the other, whatever the baseline and however slowly it got there.
+        low = baseline(0.9, 240.0, "11262026090000")
+        self.assertEqual(g.check_plausibility(6.3, at("11272026090000"), 300.0, low, [])["rule"], "rating")
+        self.assertIsNone(g.check_plausibility(0.8, at("11272026090000"), 300.0, low, []))
+        high = baseline(5.4, 3000.0, "11262026090000")
+        self.assertEqual(g.check_plausibility(2.0, at("11272026090000"), 4000.0, high, [])["rule"], "rating")
+        self.assertIsNone(g.check_plausibility(5.8, at("11272026090000"), 4000.0, high, []))
+
+    def test_the_six_feet_of_a_rainy_night(self):
+        # 2026-11-30 07:44: the 21:24 photo read 6.3 ft off the wall, the
+        # baseline was 1.7 ft from 16:03 at 653 cfs, and USGS did not answer.
+        # Ten runs before it, with a flow, it had been refused each time.
+        prev = baseline(1.7, 653.0, "11292026160304")
+        photo = at("11292026212429")
+        self.assertEqual(g.check_plausibility(6.3, photo, None, prev, [])["rule"], "noflow")
+        self.assertEqual(g.check_plausibility(6.3, photo, 733.0, prev, [])["rule"], "rating")
+        self.assertIsNone(g.check_plausibility(1.7, photo, None, prev, []))
+        self.assertIsNone(g.check_plausibility(1.7, photo, 733.0, prev, []))
 
     def test_a_reading_from_another_reader_version_is_not_judged(self):
         prev = baseline(1.1, 508.0, "11262026092337", version=g.READER_VERSION - 1)
@@ -888,6 +1060,31 @@ class WholeRun(unittest.TestCase):
         self.assertEqual(page["level"], 1.9)
         self.assertNotIn("unread", page)
         self.assertEqual(page["previous_level"], 1.0, "the trend must stay against yesterday")
+
+    def test_a_published_photo_is_read_again_when_asked(self):
+        # After a reader fix: the same photo, the new reader's number.
+        self.photo("11292026092440", 2.0)
+        self.assertEqual(g.main(), "published")
+        self.assertEqual(self.page()["level"], 2.0)
+        self.levels[self.s3.images[-1]] = 1.74
+        self.assertIsNone(g.main(), "a scheduled run must not read it twice")
+        self.assertEqual(g.main(reread=True), "published")
+        page = self.page()
+        self.assertEqual(page["level"], 1.7)
+        self.assertEqual(page["newest_image_stamp"], "11292026092440")
+
+    def test_the_lambda_takes_that_request_in_its_event(self):
+        # main() is stubbed and returns None, so the handler does not go on
+        # to rebuild the photo index: that writes to the real bucket.
+        asked = []
+        real = g.main
+        g.main = lambda reread=False: asked.append(reread)
+        try:
+            for event in ({"reread": True}, {}, None):
+                self.assertEqual(g.handler(event), {"outcome": "unchanged"})
+        finally:
+            g.main = real
+        self.assertEqual(asked, [True, False, False])
 
     def test_steady_storm_rise_is_never_held(self):
         self.photo("11262026090000", 1.1)
