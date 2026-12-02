@@ -230,6 +230,8 @@ class KnownFrames(unittest.TestCase):
 # is the bottom edge of its numeral, a numeral is half a foot tall. This list
 # is meant to grow: when scripts/evaluate_archive.py turns up a photo the reader
 # gets wrong, fix the reader and add the photo here with what it shows.
+FALLEN = f"{TRUSS}-55-4-12022026074011-OD-SYFW00397.jpg"      # 2026-12-02 07:40, the river back down from 3.0 ft
+
 READ_BY_EYE = [
     # file, level, tolerance, what the photo shows
     (f"{TRUSS}-82-3-11272026092420-C-SYFW00331.jpg", 2.0, 0.06, "water at the foot of the 2, board wet to under the 3"),
@@ -252,6 +254,11 @@ READ_BY_EYE = [
      "infrared at first light: the whole 2 and a strip of board under it (the deployed reader said 6.27 again)"),
     (CLEAR, 1.74, 0.08, "daylight, 2.5 h later: the whole 2, a quarter foot of wet board under it, then both "
                         "upside down in flat water (read 2.00, the foot of the 2; Max: the pic doesn't back that up)"),
+    (f"{TRUSS}-52-4-12012026121702-OD-SYFW00386.jpg", 2.97, 0.06, "the peak of 2026-12-01: water at the foot of the 3"),
+    (f"{TRUSS}-51-4-12012026152145-V-SYFW00394.jpg", 2.97, 0.06, "the same that afternoon, a kayak in the frame"),
+    (FALLEN, 2.38, 0.08, "the next morning, grey light: the whole 3, half a foot of wet board under it, the top of "
+                         "the 2, then water (read 3.00 at high confidence; Max: we are nowhere near 3 anymore)"),
+    (f"{TRUSS}-54-4-12022026092418-C-SYFW00398.jpg", 2.36, 0.08, "the same at 9:24, the flow down another 3% (read 3.00)"),
 ]
 
 
@@ -516,6 +523,9 @@ class TheWayBackDown(unittest.TestCase):
         # under the staff will not do: it starts with a dark strip and then
         # the staff's reflection, which is a mirror by another name.) No
         # real photo has shown this, so whatever is read is low confidence.
+        # The water goes right across the wall beside the staff, as a river
+        # does: with rock left standing under the "surface" either side, the
+        # wall says the water is lower (THE WALL IS STILL ROCK UNDER IT).
         img, cal = wet_above(WET)
         surface = int(g.read_one(frame(WET), TRUSS)["pixel_waterline_y"])
         x0, x1 = cal["staff_x"]
@@ -525,7 +535,7 @@ class TheWayBackDown(unittest.TestCase):
                 top = int(round(cal["a"] + cal["b"] * level))
                 W, H = out.size
                 open_water = img.crop((x0 - 110, surface + 4, x0 - 30, H - 20))
-                for x in range(x0 - 40, x1 + 40, 80):
+                for x in range(x0 - 200, x1 + 200, 80):
                     out.paste(open_water.crop((0, 0, 80, min(open_water.height, H - 20 - top))), (x, top))
                 r = g.read_one(png(out), TRUSS)
                 self.assertAlmostEqual(r["level"], level, delta=0.1)
@@ -859,7 +869,144 @@ def at(stamp):
     return datetime.strptime(stamp, g.STAMP_FMT)
 
 
+class WetRockIsNotWater(unittest.TestCase):
+    """2026-12-02: the river down from 3.0 ft to 2.4, the reader still on the foot of the 3."""
+
+    def test_the_morning_the_river_had_dropped(self):
+        for name in (FALLEN, f"{TRUSS}-54-4-12022026092418-C-SYFW00398.jpg"):
+            with self.subTest(photo=name[16:]):
+                r = g.read_one(frame(name), TRUSS)
+                self.assertLess(r["level"], 2.5, "still reading the end of the dry board")
+                self.assertGreater(r["level"], 2.25)
+                self.assertEqual(r["wall_used"], "wet")
+                self.assertNotEqual(r["confidence"], "high")
+                self.assertIn("wet rock", r["notes"])
+
+    def test_the_wall_says_how_far_down_it_is_still_rock(self):
+        img, cal = registered(FALLEN)
+        cal = dict(cal, **{k: v for k, v in g.register_sideways(frame(FALLEN), cal).items() if k.startswith("side")})
+        wall = g.wall_dry_extent(frame(FALLEN), cal)
+        self.assertAlmostEqual(g.level_at(cal, wall["dry_to_y"]), 3.08, delta=0.1)     # the old high-water line
+        self.assertAlmostEqual(g.level_at(cal, wall["faint_to_y"]), 2.48, delta=0.1)   # where the rock goes under
+        self.assertGreaterEqual(wall["faint_rows"], 10)
+        self.assertGreaterEqual(wall["faint_match"], g.WALL_WET)
+
+    def test_water_at_the_foot_of_the_3_is_left_there(self):
+        # The day before: the same step on the staff, and it was the river.
+        for name in (f"{TRUSS}-52-4-12012026121702-OD-SYFW00386.jpg", f"{TRUSS}-51-4-12012026152145-V-SYFW00394.jpg"):
+            with self.subTest(photo=name[16:]):
+                r = g.read_one(frame(name), TRUSS)
+                self.assertAlmostEqual(r["level"], 2.97, delta=0.06)
+                self.assertNotEqual(r["wall_used"], "wet")
+
+    def test_no_other_daylight_photo_read_by_eye_is_touched(self):
+        for name, level, tol, shows in READ_BY_EYE[:-2]:
+            with self.subTest(photo=name[16:]):
+                self.assertNotEqual(g.read_one(frame(name), TRUSS).get("wall_used"), "wet")
+
+
+class TheFlowMustNotGoDark(unittest.TestCase):
+    """USGS on 2026-12-01: 4,830 cfs for a river at 1,170, then nothing for eighteen hours."""
+
+    NOW = datetime(2026, 12, 1, 14, 24, tzinfo=g.PACIFIC)
+
+    def answer(self, flows, stage=4.27, step_min=15, end=None):
+        end = end or self.NOW.replace(minute=15)
+        times = [end - timedelta(minutes=step_min * (len(flows) - 1 - i)) for i in range(len(flows))]
+
+        def series(code, values):
+            return {"variable": {"variableCode": [{"value": code}]},
+                    "values": [{"value": [{"value": str(v), "dateTime": t.isoformat()} for t, v in zip(times, values)]}]}
+        return {"value": {"timeSeries": [series("00060", flows), series("00065", [stage] * len(flows))]}}
+
+    def test_an_ordinary_answer(self):
+        out = g.flow_from_usgs(self.answer([1150, 1160, 1170, 1160, 1180]), self.NOW)
+        self.assertEqual(out["usgs_cfs"], 1180.0)
+        self.assertEqual(out["usgs_stage_ft"], 4.27)
+
+    def test_four_times_the_flow_in_fifteen_minutes_is_not_the_river(self):
+        out = g.flow_from_usgs(self.answer([1150, 1160, 1170, 1160, 4830]), self.NOW)
+        self.assertEqual(out["usgs_cfs"], 1160.0, "the value before the spike")
+        # ... and a real storm rise, 17% in the hour, is.
+        out = g.flow_from_usgs(self.answer([1000, 1040, 1080, 1120, 1170]), self.NOW)
+        self.assertEqual(out["usgs_cfs"], 1170.0)
+
+    def test_missing_markers_at_the_end_do_not_hide_the_values_before_them(self):
+        out = g.flow_from_usgs(self.answer([1150, 1160, 1170, -999999, -999999]), self.NOW)
+        self.assertEqual(out["usgs_cfs"], 1170.0)
+
+    def test_a_flow_from_hours_back_is_no_flow(self):
+        late = self.NOW + timedelta(hours=8)
+        self.assertNotIn("usgs_cfs", g.flow_from_usgs(self.answer([1150, 1160, 1170, 1160, 1180]), late))
+        self.assertNotIn("usgs_cfs", g.flow_from_usgs(self.answer([-999999] * 5), self.NOW))
+        self.assertEqual(g.flow_from_usgs({"value": {"timeSeries": []}}, self.NOW), {})
+
+    def forecast(self, issued="2026-12-02T15:53:00Z", units="kcfs"):
+        return {"issuedTime": issued, "secondaryUnits": units, "data": [
+            {"validTime": "2026-12-02T18:00:00Z", "primary": 3.99, "secondary": 0.918},
+            {"validTime": "2026-12-03T00:00:00Z", "primary": 3.91, "secondary": 0.851},
+            {"validTime": "2026-12-03T06:00:00Z", "primary": 3.85, "secondary": -999},
+        ]}
+
+    def test_the_forecast_stands_in(self):
+        at_one = datetime(2026, 12, 2, 13, 0, tzinfo=g.PACIFIC)          # half way between the two points
+        out = g.flow_from_forecast(self.forecast(), at_one)
+        self.assertAlmostEqual(out["usgs_cfs"], 885.0, delta=1.0)
+        self.assertEqual(out["flow_source"], "forecast")
+        before_it = datetime(2026, 12, 2, 8, 0, tzinfo=g.PACIFIC)        # two hours before its first point
+        self.assertEqual(g.flow_from_forecast(self.forecast(), before_it)["usgs_cfs"], 918.0)
+
+    def test_an_old_forecast_or_one_that_does_not_reach_is_no_flow(self):
+        at_one = datetime(2026, 12, 2, 13, 0, tzinfo=g.PACIFIC)
+        self.assertEqual(g.flow_from_forecast(self.forecast(issued="2026-11-30T15:53:00Z"), at_one), {})
+        self.assertEqual(g.flow_from_forecast(self.forecast(units="furlongs"), at_one), {})
+        self.assertEqual(g.flow_from_forecast(self.forecast(), at_one + timedelta(hours=12)), {})
+        self.assertEqual(g.flow_from_forecast({}, at_one), {})
+
+
 class Plausibility(unittest.TestCase):
+
+    def test_the_river_moved_and_the_number_did_not(self):
+        # 2026-12-02: 3.0 ft at 1,160 cfs the day before; at 7:40 the flow is
+        # 988 and the photo reads 3.0 again, the foot of the 3 over wet board.
+        prev = baseline(3.0, 1160.0, "12012026121702")
+        photo = at("12022026074011")
+        doubt = g.check_plausibility(3.0, photo, 988.0, prev, [])
+        self.assertEqual(doubt["rule"], "stuck")
+        self.assertEqual(g.check_plausibility(3.0, photo, 962.0, prev, [], track=False)["rule"], "stuck")
+        self.assertEqual(g.check_plausibility(3.04, photo, 918.0, prev, [])["rule"], "stuck")
+        # A reading that has gone the way the flow went is not stuck ...
+        for level in (2.9, 2.78, 2.6, 2.4):
+            with self.subTest(level=level):
+                self.assertIsNone(g.check_plausibility(level, photo, 988.0, prev, []))
+        # ... nor is one on a flow that has not moved the river that far yet.
+        self.assertIsNone(g.check_plausibility(3.0, at("12012026212359"), 1120.0, prev, []))
+        self.assertIsNone(g.check_plausibility(3.0, at("12022026033000"), 1080.0, prev, []))
+
+    def test_a_rising_river_and_a_number_that_did_not_rise(self):
+        prev = baseline(2.0, 756.0, "11302026092422")
+        self.assertEqual(g.check_plausibility(2.0, at("11302026170000"), 1040.0, prev, [])["rule"], "stuck")
+        self.assertEqual(g.check_plausibility(1.9, at("11302026170000"), 1040.0, prev, [])["rule"], "stuck")
+        self.assertIsNone(g.check_plausibility(2.4, at("11302026170000"), 1040.0, prev, []))
+
+    def test_a_number_that_has_always_read_so_at_this_flow_is_not_stuck(self):
+        prev = baseline(3.0, 1160.0, "12012026121702")
+        history = [{"level": 3.0, "usgs_cfs": q, "confidence": "high",
+                    "reader_version": g.READER_VERSION} for q in (960.0, 990.0, 1010.0)]
+        self.assertIsNone(g.check_plausibility(3.0, at("12022026074011"), 988.0, prev, history))
+        forecasts = [dict(e, flow_source="forecast") for e in history]
+        self.assertEqual(g.check_plausibility(3.0, at("12022026074011"), 988.0, prev, forecasts)["rule"], "stuck")
+
+    def test_a_drop_the_flow_explains_is_not_held(self):
+        # The right reading that morning: down 0.6 ft with the flow down 15
+        # to 17%. Until 2026-12-02 any jump over half a foot needed 25%.
+        prev = baseline(3.0, 1160.0, "12012026121702")
+        for cfs in (988.0, 962.0):
+            with self.subTest(cfs=cfs):
+                self.assertIsNone(g.check_plausibility(2.4, at("12022026074011"), cfs, prev, []))
+        # The flow has to be there all the same.
+        self.assertEqual(g.check_plausibility(2.4, at("12022026074011"), 1090.0, prev, [])["rule"], "flow")
+        self.assertEqual(g.check_plausibility(1.9, at("12022026074011"), 988.0, prev, [])["rule"], "flow")
 
     def test_the_misread_of_2026_11_26_is_held(self):
         # 1.1 ft from the 9:23 photo at 508 cfs; 96 minutes later 1.9 at 514.
@@ -1083,11 +1230,14 @@ class WholeRun(unittest.TestCase):
         self.levels = {}
         self.cfs = 508.0
         self.saved = {k: getattr(g, k) for k in
-                      ("s3", "read_one", "fetch_image_bytes", "fetch_usgs", "build_closeup",
+                      ("s3", "read_one", "fetch_image_bytes", "fetch_usgs", "fetch_forecast", "build_closeup",
                        "print", "FORCE_PUBLISH") if hasattr(g, k)}
+        self.forecast = None
         g.s3 = self.s3
         g.fetch_image_bytes = lambda key: key.encode()
         g.fetch_usgs = lambda: {"usgs_cfs": self.cfs} if self.cfs else {}
+        g.fetch_forecast = lambda now=None: ({"usgs_cfs": self.forecast, "flow_source": "forecast"}
+                                             if self.forecast else {})
         g.build_closeup = lambda sample: {"closeup_taken": (sample or {}).get("taken")}
         g.print = lambda *a, **k: None
         g.FORCE_PUBLISH = False
@@ -1169,6 +1319,59 @@ class WholeRun(unittest.TestCase):
         page = self.page()
         self.assertEqual(page["level"], 1.7)
         self.assertEqual(page["newest_image_stamp"], "11292026092440")
+
+    def test_the_night_usgs_went_dark(self):
+        # 2026-12-01/02. 3.0 ft at 1,160 cfs at midday; then no flow from
+        # USGS until the next morning, the river down to 2.4.
+        self.cfs = 1160.0
+        self.photo("12012026121702", 2.96)
+        self.assertEqual(g.main(), "published")
+        self.assertEqual(self.page()["baseline_cfs"], 1160.0)
+        self.cfs = None
+        self.forecast = 990.0
+        # The photo as it was read that morning: the foot of the 3 again.
+        self.photo("12022026074011", 3.0)
+        self.assertEqual(g.main(), "held")
+        page = self.page()
+        self.assertEqual(page["unread"]["rule"], "stuck")
+        self.assertEqual(page["newest_image_stamp"], "12012026121702")
+        # ... and as it reads now.
+        self.levels[self.s3.images[-1]] = 2.39
+        self.assertEqual(g.main(), "published")
+        page = self.page()
+        self.assertEqual(page["level"], 2.4)
+        self.assertEqual(page["flow_source"], "forecast")
+        self.assertEqual((page["baseline_level"], page["baseline_cfs"]), (3.0, 1160.0), "a forecast became the baseline")
+        self.assertEqual(self.history()[-1]["flow_source"], "forecast")
+
+    def test_with_no_flow_from_anywhere_the_page_says_so(self):
+        self.cfs = 1160.0
+        self.photo("12012026121702", 2.96)
+        self.assertEqual(g.main(), "published")
+        self.assertNotEqual(self.page()["confidence"], "low")
+        self.cfs = None
+        self.photo("12022026074011", 2.8)
+        self.assertEqual(g.main(), "published")
+        page = self.page()
+        self.assertEqual(page["level"], 2.8)
+        self.assertEqual(page["confidence"], "low", "nothing checked it and the page called it sure")
+        self.assertEqual(page["baseline_level"], 3.0)
+
+    def test_reading_again_corrects_a_baseline_that_came_from_the_same_photo(self):
+        # 9:34 that morning: the 9:24 photo read 3.0 and became the baseline.
+        # Read again after the fix it is 2.36, "0.6 ft in no time at all".
+        self.cfs = 962.0
+        self.photo("12022026092418", 3.0)
+        self.assertEqual(g.main(), "published")
+        self.assertEqual(self.page()["baseline_photo_stamp"], "12022026092418")
+        self.levels[self.s3.images[-1]] = 2.36
+        self.assertEqual(g.main(reread=True), "published")
+        page = self.page()
+        self.assertEqual((page["level"], page["baseline_level"]), (2.4, 2.4))
+        # What needs no baseline still applies: 6.3 ft at 962 cfs is refused.
+        self.levels[self.s3.images[-1]] = 6.3
+        self.assertEqual(g.main(reread=True), "held")
+        self.assertEqual(self.page()["level"], 2.4)
 
     def test_a_run_with_no_answer_from_usgs_uses_the_flow_it_kept(self):
         self.photo("11292026160304", 1.7)

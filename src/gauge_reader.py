@@ -1232,6 +1232,52 @@ WALL_REACH_FT = float(os.environ.get("WALL_REACH_FT", "0.75"))    # how far belo
 WALL_FAINT = float(os.environ.get("WALL_FAINT", "0.10"))
 WALL_FAINT_FT = float(os.environ.get("WALL_FAINT_FT", "0.20"))
 WALL_HIGH_ROWS = int(os.environ.get("WALL_HIGH_ROWS", "30"))
+# THE WALL IS STILL ROCK UNDER IT (added 2026-12-02, after Max: "we are
+# nowhere near 3 anymore"). The river peaked at 3.0 ft on 2026-12-01 and by
+# 7:40 the next morning had dropped to about 2.4: the "3" stood whole, the
+# board under it was dark and wet for half a foot, the top of the "2" showed
+# and then the water. The reader said 3.00, high confidence. Everything
+# above reads the highest step in the stretch the wall brackets, and the
+# highest step there was the foot of the "3": dry white paint ending on wet
+# board, which to the staff's column is the same as ending on water. The
+# rule for a numeral over wet board (A WHOLE NUMERAL WITH WET BOARD UNDER
+# IT) knows a board that is wet above the numeral too, and tan; this one was
+# dry above and grey in the dawn light.
+#
+# The wall had the answer and was only asked half the question. Rock the
+# river has just left is wet and dark, and matches its dry reference at 0.15
+# to 0.30: under WALL_MATCH, so "certainly dry" stopped at 3.08 ft, the old
+# high-water line. But it matched like that for fourteen rows without a
+# break, to 2.48 ft, and then not at all. In the two photos of the day
+# before, river really at the foot of the "3", the rows under the certain
+# wall are -0.14 to 0.07 from the first one down. Water does not match;
+# wet rock does. A stray patch of water can (four rows at 0.15 to 0.27 in
+# the reflection of the painted stripe), so what counts is the faint
+# stretch as wall_dry_extent walks it, joined to the certain wall with never
+# two rows running under WALL_FAINT, when it is WALL_WET_FT long and
+# matches at WALL_WET on average. (Not every row of it: at 9:24 the same
+# morning one row of the thirteen dipped to 0.10.) The two photos of that
+# morning have 13 and 14 rows at 0.21 and 0.18, the reading 0.52 ft above
+# the end of them. In the other 100 daylight photos to date no reading sits
+# more than 0.12 ft above the end of the faint stretch, and the nearest a
+# simulated flood comes is 8 rows at 0.16 with the reading 0.36 ft above.
+# Only where the wall stops high: at its foot (under about 2.2 ft) the
+# reference is itself wet and featureless and matches anything faintly.
+#
+# So: a daylight reading that sits WALL_WET_FT or more above the end of
+# such a stretch is on the board above the water, not on the water. The
+# surface is WALL_WET_FOOT_FT under the end of it (in the four photos
+# measured, 0.06 to 0.15 ft: the rows right at the water are too dark to
+# match), and
+# the staff is asked for an edge within WALL_WET_EDGE_FT of that: paint
+# going dark, which is the water cutting a numeral or a numeral's foot at
+# the surface. With an edge there the two agree and it is a reading; with
+# none it is the wall's estimate, at low confidence.
+WALL_WET = float(os.environ.get("WALL_WET", "0.15"))
+WALL_WET_FT = float(os.environ.get("WALL_WET_FT", "0.40"))
+WALL_WET_FOOT_FT = float(os.environ.get("WALL_WET_FOOT_FT", "0.10"))
+WALL_WET_EDGE_FT = float(os.environ.get("WALL_WET_EDGE_FT", "0.20"))
+WALL_WET_EDGE = float(os.environ.get("WALL_WET_EDGE", "30"))      # paint over what is under it, grey levels
 _WALL_CACHE = {}
 
 
@@ -1362,9 +1408,14 @@ def wall_dry_extent(image_bytes, cal):
             faint = i
         elif i - faint >= 2:
             break
+    # How long that stretch is and how well it matches on the whole: see THE
+    # WALL IS STILL ROCK UNDER IT.
+    stretch = prof[last + 1:faint + 1]
     return {
         "dry_to_y": dry_to * ky + dy,
         "faint_to_y": (r0 + faint) * ky + dy,
+        "faint_rows": len(stretch) * ky,
+        "faint_match": sum(stretch) / len(stretch) if stretch else 0.0,
         "to_limit": dry_to >= r1 - 8,
         "rows": good,
     }
@@ -2587,6 +2638,42 @@ def numerals_veto(image_bytes, cal, level):
     return standing if len(standing) >= NUMERAL_VETO_COUNT else []
 
 
+def staff_edge_near(image_bytes, cal, y, reach):
+    """
+    The strongest place within `reach` rows of frame row y where the staff's
+    column goes from paint to dark (two rows against the two under them, by
+    WALL_WET_EDGE grey levels or more), as a frame row to a fraction, at
+    half height; None if there is none. cal must be registered. See THE
+    WALL IS STILL ROCK UNDER IT.
+    """
+    from io import BytesIO
+    from PIL import Image
+
+    if not cal or not cal.get("staff_x"):
+        return None
+    img = Image.open(BytesIO(image_bytes)).convert("RGB")
+    W, H = img.size
+    x0, x1 = cal["staff_x"]
+    p = img.load()
+    lo = max(2, int(math.floor(y - reach)))
+    hi = min(H - 2, int(math.ceil(y + reach)))
+    if hi - lo < 2:
+        return None
+    top = lo - 2
+    white = [sum(_whiteness(p[x, r]) for x in range(x0, x1)) / float(x1 - x0) for r in range(top, hi + 2)]
+    best = None
+    for k in range(lo - top, hi - top + 1):
+        fall = (white[k - 2] + white[k - 1]) / 2.0 - (white[k] + white[k + 1]) / 2.0
+        if fall >= WALL_WET_EDGE and (best is None or fall > best[0]):
+            best = (fall, k)
+    if best is None:
+        return None
+    k = best[1]
+    over, under = max(white[k - 2], white[k - 1]), min(white[k], white[k + 1])
+    at = _half_height(white, k - 2, k + 1, (over + under) / 2.0, rising=False)
+    return top + (at if at is not None else float(k))
+
+
 def _read_staff(image_bytes, cal, frame):
     """
     The staff's column: registration, waterline, the wall as a check on it.
@@ -2735,10 +2822,41 @@ def _read_staff(image_bytes, cal, frame):
             raise ValueError(f"the staff reads {claimed:.2f} ft where the wall beside it is dry "
                              f"(to {dry_level:.2f} ft or lower), and shows no surface below that")
 
+    # Rock, wet or dry, is not water: see THE WALL IS STILL ROCK UNDER IT.
+    ppf = cal["px_per_ft"]
+    if (not infrared and wall is not None and not flags.get("sides")
+            and wall["faint_to_y"] <= (cal["wall"]["rows"][1] - WALL_HIGH_ROWS) * cal["ky"] + dy
+            and wall["faint_rows"] >= WALL_WET_FT * ppf and wall["faint_match"] >= WALL_WET
+            and wall["faint_to_y"] - px_y >= WALL_WET_FT * ppf):
+        claimed = level_at(cal, px_y)
+        about = wall["faint_to_y"] + WALL_WET_FOOT_FT * ppf
+        edge = staff_edge_near(image_bytes, cal, about, WALL_WET_EDGE_FT * ppf)
+        if edge is not None and edge > px_y + 0.5 * WALL_WET_FT * ppf:
+            log.info("    staff read %.2f ft, but the wall beside it is still rock, wet, down to %.2f ft, "
+                     "and the staff's paint goes dark at %.2f ft: that is the surface", claimed,
+                     level_at(cal, wall["faint_to_y"]), level_at(cal, edge))
+            px_y, px_q = edge, 0.30
+            px_detail = (f"the rock wall beside the staff is wet rock, not water, down to "
+                         f"{level_at(cal, wall['faint_to_y']):.2f} ft, and the staff's paint goes dark just "
+                         f"under that (first read {claimed:.2f} ft, the end of the dry board)")
+            flags = {"reflection": False, "band": False, "under_band": True, "wet_wall": True}
+            wall_used = "wet"
+        else:
+            log.info("    staff read %.2f ft, but the wall beside it is still rock, wet, down to %.2f ft "
+                     "and the staff shows no edge there — taking the level from the wall", claimed,
+                     level_at(cal, wall["faint_to_y"]))
+            px_y, px_q = about, 0.25
+            px_detail = (f"the rock wall beside the staff is wet rock, not water, down to "
+                         f"{level_at(cal, wall['faint_to_y']):.2f} ft (first read {claimed:.2f} ft, the end "
+                         f"of the dry board); level taken from where the wall goes under — an estimate")
+            flags = {"reflection": False, "band": False, "under_band": True, "wall": True, "wet_wall": True}
+            wall_used = "estimate"
+
     # A step on a numeral's foot mark is where its paint ends. With wet
     # board under it the water is lower: see A WHOLE NUMERAL WITH WET BOARD
     # UNDER IT.
-    if not infrared and not (flags.get("wall") or flags.get("mirror") or flags.get("band")):
+    if not infrared and not (flags.get("wall") or flags.get("mirror") or flags.get("band")
+                             or flags.get("wet_wall")):
         clear = under_a_whole_numeral(image_bytes, cal, px_y)
         if clear is not None and clear["y"] is not None and wall is not None and not wall["to_limit"] \
                 and clear["y"] > wall["dry_to_y"] + WALL_REACH_FT * cal["px_per_ft"]:
@@ -3226,30 +3344,102 @@ def reader_summary(result):
 
 # -- Cross-check --------------------------------------------------------------
 
+# THE FLOW MUST NOT GO DARK (added 2026-12-02). Every check on a reading
+# that is not in the photo goes through the flow, and on 2026-12-01 at 2:24
+# PM USGS answered 4,830 cfs for a river at 1,170, then gave no usable value
+# for eighteen hours (it filled the gap in afterwards). The kept flow ran
+# out after USGS_KEEP_H, and from then until 9 the next morning no rule that
+# needs a flow could speak: a photo read 3.0 ft on a river that had dropped
+# to 2.4 and nothing questioned it. Three changes:
+#
+#   * the newest value is the newest VALID one in the answer (the last entry
+#     can be a missing-data marker while good ones stand before it), it has
+#     to be under USGS_FRESH_H old, and it has to sit within USGS_SPIKE of
+#     the median of the two hours before it. The fastest hour of the largest
+#     storms on record here is a 17% rise; four times the flow in fifteen
+#     minutes is the telemetry, not the river.
+#   * when USGS has nothing and the kept flow has run out, the flow is the
+#     Northwest River Forecast Center's forecast for the same gauge (NWS
+#     location UNDW1), which is a model and needs no telemetry. On the
+#     morning this was written it had 918 cfs for 10 AM against USGS's 962
+#     at 9. It is marked as a forecast: good for "has the river moved, and
+#     which way", too loose for the steady rule's 5% and never a baseline.
+#   * with no flow from anywhere, a reading is still published (the page
+#     must not freeze for want of USGS) but at low confidence: nothing but
+#     the photo stands behind it.
+USGS_FRESH_H = float(os.environ.get("USGS_FRESH_H", "3"))      # USGS posts hourly, often an hour behind
+USGS_SPIKE = float(os.environ.get("USGS_SPIKE", "0.5"))
+FORECAST_GAUGE = os.environ.get("FORECAST_GAUGE", "UNDW1")
+FORECAST_MAX_AGE_H = float(os.environ.get("FORECAST_MAX_AGE_H", "36"))
+FORECAST_REACH_H = float(os.environ.get("FORECAST_REACH_H", "6"))
+
+
+def _when(text):
+    """A timestamp from USGS or the Weather Service as an aware datetime, or None."""
+    try:
+        t = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo else pytz.utc.localize(t)
+
+
+def flow_from_usgs(data, now=None):
+    """
+    {"usgs_cfs", "usgs_stage_ft", "usgs_flow_at_iso"} from a USGS instantaneous
+    values answer: the newest value that is valid, fresh and not a spike.
+    Without such a flow, {} or the stage alone. See THE FLOW MUST NOT GO DARK.
+    """
+    now = now or datetime.now(PACIFIC)
+    out = {}
+    for series in data["value"]["timeSeries"]:
+        code = series["variable"]["variableCode"][0]["value"]
+        good = []
+        for item in (series.get("values") or [{}])[0].get("value") or []:
+            try:
+                v = float(item["value"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            t = _when(item.get("dateTime"))
+            if t is not None and v > -999:
+                good.append((t, v))
+        good.sort()
+        if code == "00060":
+            while good:
+                t, v = good[-1]
+                before = [q for bt, q in good[:-1] if (t - bt).total_seconds() <= 2 * 3600.0]
+                usual = statistics.median(before) if len(before) >= 3 else None
+                if usual and not (usual / (1.0 + USGS_SPIKE) <= v <= usual * (1.0 + USGS_SPIKE)):
+                    log.warning("USGS's value for %s is %.0f cfs with %.0f in the two hours before it: "
+                                "not believed.", t.astimezone(PACIFIC).strftime("%-I:%M %p"), v, usual)
+                    good.pop()
+                    continue
+                break
+            if not good or v <= 0:
+                continue
+            age = (now - t).total_seconds() / 3600.0
+            if age > USGS_FRESH_H:
+                log.warning("USGS's newest flow is from %.1f hours ago: no flow from it this run.", age)
+                continue
+            out["usgs_cfs"] = v
+            out["usgs_flow_at_iso"] = t.isoformat()
+        elif code == "00065" and good and (now - good[-1][0]).total_seconds() <= USGS_FRESH_H * 3600.0:
+            out["usgs_stage_ft"] = good[-1][1]
+    return out
+
+
 def fetch_usgs():
     """
     Concurrent USGS reading, recorded alongside ours. Not used to correct the
-    staff reading — it is the independent signal that makes a stuck value
-    detectable after the fact.
+    staff reading — it is the independent signal the plausibility gate
+    judges a reading against.
     """
     url = ("https://waterservices.usgs.gov/nwis/iv/"
            f"?sites={USGS_SITE}&parameterCd=00060,00065&period=PT6H&format=json")
+    out = {}
     for attempt in range(USGS_TRIES):       # one bad answer must not cost the run its flow
         out = {}
         try:
-            data = requests.get(url, timeout=20).json()
-            for series in data["value"]["timeSeries"]:
-                code = series["variable"]["variableCode"][0]["value"]
-                values = series["values"][0]["value"]
-                if not values:
-                    continue
-                v = float(values[-1]["value"])
-                if v <= -999:
-                    continue
-                if code == "00060":
-                    out["usgs_cfs"] = v
-                elif code == "00065":
-                    out["usgs_stage_ft"] = v
+            out = flow_from_usgs(requests.get(url, timeout=20).json())
             if out.get("usgs_cfs"):
                 return out
         except Exception as e:
@@ -3257,6 +3447,55 @@ def fetch_usgs():
         if attempt + 1 < USGS_TRIES:
             time.sleep(2)
     return out
+
+
+def flow_from_forecast(data, now=None):
+    """
+    The flow the river forecast gives for `now`, from a Weather Service
+    stageflow/forecast answer: {"usgs_cfs", "flow_source": "forecast", ...},
+    or {} when the forecast is old, in units not known here, or does not
+    reach within FORECAST_REACH_H of now.
+    """
+    now = now or datetime.now(PACIFIC)
+    issued = _when(data.get("issuedTime"))
+    if issued is None or (now - issued).total_seconds() > FORECAST_MAX_AGE_H * 3600.0:
+        return {}
+    scale = {"kcfs": 1000.0, "cfs": 1.0}.get(str(data.get("secondaryUnits") or "").strip().lower())
+    if scale is None:
+        return {}
+    points = []
+    for item in data.get("data") or []:
+        t = _when(item.get("validTime"))
+        try:
+            q = float(item.get("secondary")) * scale
+        except (TypeError, ValueError):
+            continue
+        if t is not None and q > 0:         # missing values are -999
+            points.append((t, q))
+    points.sort()
+    before = [pt for pt in points if pt[0] <= now]
+    after = [pt for pt in points if pt[0] > now]
+    reach = FORECAST_REACH_H * 3600.0
+    if before and after:
+        (t0, q0), (t1, q1) = before[-1], after[0]
+        cfs = q0 + (q1 - q0) * (now - t0).total_seconds() / (t1 - t0).total_seconds()
+    elif after and (after[0][0] - now).total_seconds() <= reach:
+        cfs = after[0][1]
+    elif before and (now - before[-1][0]).total_seconds() <= reach:
+        cfs = before[-1][1]
+    else:
+        return {}
+    return {"usgs_cfs": float(round(cfs)), "flow_source": "forecast", "flow_forecast_issued_iso": issued.isoformat()}
+
+
+def fetch_forecast(now=None):
+    """The forecast flow at Underwood for now, or {}. See THE FLOW MUST NOT GO DARK."""
+    url = f"https://api.water.noaa.gov/nwps/v1/gauges/{FORECAST_GAUGE}/stageflow/forecast"
+    try:
+        return flow_from_forecast(requests.get(url, timeout=20).json(), now)
+    except Exception as e:
+        log.warning("River forecast unavailable: %s", e)
+        return {}
 
 
 # -- The flow kept, and the reader's pulse ------------------------------------
@@ -3309,16 +3548,24 @@ def kept_flow(now=None):
 
 
 def flow_for_run():
-    """This run's USGS reading; failing that, the kept one. See THE READER'S PULSE."""
+    """
+    This run's USGS reading; failing that, the kept one; failing that, the
+    river forecast's. See THE READER'S PULSE and THE FLOW MUST NOT GO DARK.
+    """
     usgs = fetch_usgs()
     if usgs.get("usgs_cfs"):
         return usgs
     kept = kept_flow()
-    if kept is None:
-        return usgs
-    log.warning("USGS gave no flow this run: judging against the %.0f cfs of %.1f h ago.",
-                kept["cfs"], kept["age_h"])
-    return {"usgs_cfs": float(kept["cfs"]), "usgs_flow_kept_from": kept["at_iso"]}
+    if kept is not None:
+        log.warning("USGS gave no flow this run: judging against the %.0f cfs of %.1f h ago.",
+                    kept["cfs"], kept["age_h"])
+        return {"usgs_cfs": float(kept["cfs"]), "usgs_flow_kept_from": kept["at_iso"]}
+    forecast = fetch_forecast()
+    if forecast.get("usgs_cfs"):
+        log.warning("USGS has given no flow for over %g hours: judging against the river forecast "
+                    "for Underwood, %.0f cfs.", USGS_KEEP_H, forecast["usgs_cfs"])
+        return forecast
+    return usgs
 
 
 def camera_battery(keys, now=None):
@@ -3361,7 +3608,7 @@ def write_pulse(outcome, error=None, now=None):
     usgs = _RUN.get("usgs")
     if usgs is None:
         usgs = fetch_usgs()                 # a run with no new photo still keeps the flow fresh
-    if usgs.get("usgs_cfs") and not usgs.get("usgs_flow_kept_from"):
+    if usgs.get("usgs_cfs") and not usgs.get("usgs_flow_kept_from") and usgs.get("flow_source") != "forecast":
         flow = {"cfs": usgs["usgs_cfs"], "at_iso": now.isoformat()}
     else:
         flow = before.get("flow") or {}
@@ -3457,9 +3704,11 @@ def set_by_hand(level, note=None, now=None):
     })
     if stamp:
         page["baseline_photo_stamp"] = stamp
-    if cfs:
+    if cfs and usgs.get("flow_source") != "forecast":
         page["baseline_cfs"] = cfs
         page["usgs_cfs"] = cfs
+    else:
+        cfs = None
     if DRY_RUN:
         log.info("DRY_RUN — would have set the page to %.2f ft by hand.", level)
         return page
@@ -3904,7 +4153,7 @@ def levels_at_similar_flow(history, cfs):
                    or (e.get("reader_version") is None
                        and str(e.get("read_at_iso") or "")[:10] >= HISTORY_TRUSTED_FROM))
         q, lvl = e.get("usgs_cfs"), e.get("level")
-        if not current or not q or lvl is None:
+        if not current or not q or lvl is None or e.get("flow_source") == "forecast":
             continue
         if abs(q / cfs - 1.0) <= RATING_FLOW_BAND:
             out.append(float(lvl))
@@ -3943,6 +4192,31 @@ def baseline_photo_time(previous):
 # TRACK_HOURS apart, in different light, within TRACK_SPREAD (the window is
 # every photo since the page last moved, so two camps of misreads, as on
 # the 29th, do not agree). And a number set by hand moves it at once.
+#
+# THE RIVER MOVED AND THE NUMBER DID NOT (added 2026-12-02). The rules above
+# and below judge a reading that has moved: within TRACK_FLOW it must stay
+# near the baseline, and a jump of more than JUMP_FT needs the flow behind
+# it. Between them was a reading that sits still while the flow walks away.
+# On 2026-12-02 the flow was down 15% from the baseline's 1,160 cfs, the
+# river had dropped from 3.0 ft to 2.4, and the photo read 3.0: the foot of
+# a numeral over wet board, the same number as the day before, so no rule
+# was asked. That is what this class of misread looks like every time (the
+# old high-water line stays on the board), and it is the easy one to catch:
+# once the rating line makes the change in flow worth MOVE_FT, a reading
+# that has not moved MOVE_MIN the same way is not believed. Holding it costs
+# nothing, since it is the number already on the page. The line is used
+# only for its direction and rough size: over that stretch it gave -0.26 ft
+# for a river that dropped 0.6.
+#
+# And the other way about: JUMP_FLOW_FRACTION asked 25% of flow for any jump
+# over JUMP_FT, and the right reading that morning (2.4 ft, down 0.6 with
+# the flow down 17%) would have been held by it. Between 2.4 and 3 ft the
+# staff moves about 3.5 ft for each e-fold of flow, twice what it does near
+# 1 ft. So a jump needs the flow it would take at JUMP_SLOPE_MAX, the
+# steepest the staff has shown, and never more than JUMP_FLOW_FRACTION.
+MOVE_FT = float(os.environ.get("MOVE_FT", "0.20"))
+MOVE_MIN = float(os.environ.get("MOVE_MIN", "0.05"))
+JUMP_SLOPE_MAX = float(os.environ.get("JUMP_SLOPE_MAX", "4.0"))     # ft per e-fold of flow
 TRACK_FLOW = float(os.environ.get("TRACK_FLOW", "0.05"))
 TRACK_FT = float(os.environ.get("TRACK_FT", "0.15"))
 TRACK_PHOTOS = int(os.environ.get("TRACK_PHOTOS", "2"))
@@ -3994,6 +4268,23 @@ def _off_the_track(level, photo_ts, cfs, previous, support):
                     f"{expected:.2f} ft: {off:+.2f} ft on a steady river needs photos that agree")}
 
 
+def _stuck(level, cfs, base_level, base_cfs):
+    """The verdict on a reading that has not followed the flow, or None. See THE RIVER MOVED AND THE NUMBER DID NOT."""
+    here, there = rating_level(cfs), rating_level(base_cfs)
+    if here is None or there is None or abs(here - there) < MOVE_FT:
+        return None
+    worth = here - there
+    moved = float(level) - float(base_level)
+    if moved * (1.0 if worth > 0 else -1.0) >= MOVE_MIN:
+        return None
+    return {"rule": "stuck", "expected": round(float(base_level) + worth, 2),
+            "flow_change": round(cfs / base_cfs - 1.0, 3),
+            "why": (f"{level:.2f} ft with the flow {cfs / base_cfs - 1.0:+.0%} from the last trusted reading "
+                    f"({float(base_level):.1f} ft): that much flow moves the staff about {worth:+.1f} ft or "
+                    f"more, and this reading has not moved; the edge of a wet board may be reading as "
+                    f"the waterline")}
+
+
 def check_track(level, photo_ts, cfs, previous, history=None, support=None):
     """
     The steady rule alone, for a consensus the other rules have passed (main
@@ -4006,7 +4297,7 @@ def check_track(level, photo_ts, cfs, previous, history=None, support=None):
 def check_plausibility(level, photo_ts, cfs, previous, history=None, support=None, track=True):
     """
     None if this reading may be published. Otherwise a dict: "rule" ("rating",
-    "steady", "rate", "flow" or "noflow"), "why" (for the log and the notes),
+    "steady", "stuck", "rate", "flow" or "noflow"), "why" (for the log and the notes),
     and the numbers behind it. history is a list of history entries or a
     function returning one; it is only consulted when a rule has been
     broken. support is photo_support() of the consensus being judged.
@@ -4061,6 +4352,9 @@ def check_plausibility(level, photo_ts, cfs, previous, history=None, support=Non
     if verdict is None and track:
         verdict = _off_the_track(level, photo_ts, cfs, previous, support)
 
+    if verdict is None and comparable and cfs and base_cfs:
+        verdict = _stuck(level, cfs, base_level, base_cfs)
+
     if verdict is None:
         if not comparable:
             # Nothing comparable to judge against. With a flow the line above
@@ -4102,7 +4396,7 @@ def check_plausibility(level, photo_ts, cfs, previous, history=None, support=Non
                            f"it against")}
     if verdict is None and comparable and cfs and base_cfs:
         flow_change = cfs / base_cfs - 1.0
-        need = JUMP_FLOW_FRACTION
+        need = min(JUMP_FLOW_FRACTION, math.exp(abs(jump) / JUMP_SLOPE_MAX) - 1.0)
         same_way = (flow_change >= need) if jump > 0 else (flow_change <= -need / (1.0 + need))
         if not same_way:
             verdict = {"rule": "flow", "flow_change": round(flow_change, 3),
@@ -4119,7 +4413,7 @@ def check_plausibility(level, photo_ts, cfs, previous, history=None, support=Non
         past = levels_at_similar_flow(history() if callable(history) else history, cfs)
         if len(past) >= RATING_MIN_READINGS:
             usual = statistics.median(past)
-            if abs(float(level) - usual) <= (TRACK_FT if verdict["rule"] == "steady" else RATING_AGREE_FT):
+            if abs(float(level) - usual) <= (TRACK_FT if verdict["rule"] in ("steady", "stuck") else RATING_AGREE_FT):
                 log.info("Reading %.1f ft breaks the %s rule, but %d earlier readings by this reader "
                          "near %.0f cfs put the staff at %.1f ft — publishing.",
                          level, verdict["rule"], len(past), cfs, usual)
@@ -4237,7 +4531,20 @@ def main(reread=False):
     usgs = flow_for_run()
     _RUN["usgs"] = usgs
     cfs = usgs.get("usgs_cfs")
-    doubt = check_plausibility(result["level"], photo_ts, cfs, previous, read_history, track=False)
+    judged_against = previous
+    if (REREAD or reread) and previous.get("baseline_photo_stamp") in {ts.strftime(STAMP_FMT) for _, ts in window}:
+        # READ AGAIN, THE BASELINE IS THE READING BEING CORRECTED (added
+        # 2026-12-02). A photo is read again after the reader has been
+        # fixed. If the wrong reading of that same photo became the
+        # baseline, the right one is "a jump in no time at all" against it
+        # and would be held by the rate rule, as 2.4 ft would have been
+        # against the 3.0 the 9:24 photo had just put there. Such a reading
+        # is judged by what needs no baseline: the year of photos against
+        # the flow.
+        log.info("Reading again, and the baseline (%.1f ft) came from one of these photos: "
+                 "judging against the flow alone.", float(previous.get("baseline_level") or 0.0))
+        judged_against = {}
+    doubt = check_plausibility(result["level"], photo_ts, cfs, judged_against, read_history, track=False)
     if doubt and not FORCE_PUBLISH:
         log.warning("Not publishing: %s. Leaving the reading in %s unchanged; these photos "
                     "will be read again next run against the flow then.", doubt["why"], OUTPUT_KEY)
@@ -4260,7 +4567,7 @@ def main(reread=False):
     # a steady river can be: see THE RIVER'S TRACK. (Not when the photos are
     # being read again on request: that is done after the reader has been
     # fixed, and the baseline is then the reading being corrected.)
-    if not doubt and not (REREAD or reread):
+    if not doubt and not (REREAD or reread) and usgs.get("flow_source") != "forecast":
         doubt = check_track(result["level"], photo_ts, cfs, previous, read_history, photo_support(result))
         if doubt and not FORCE_PUBLISH:
             log.warning("Not publishing: %s. Leaving the reading in %s unchanged; these photos "
@@ -4325,7 +4632,13 @@ def main(reread=False):
         log.warning("FORCE_PUBLISH is set — publishing at low confidence although: %s", doubt["why"])
         payload["confidence"] = "low"
         payload["notes"] = f"{payload['notes']} | {doubt['why']}"
-    if payload["confidence"] in ("high", "medium") and cfs:
+    if not cfs and payload["confidence"] != "low":
+        # See THE FLOW MUST NOT GO DARK.
+        log.warning("No flow from USGS, the kept flow or the forecast: publishing %.1f ft at low "
+                    "confidence, with only the photo behind it.", payload["level"])
+        payload["confidence"] = "low"
+        payload["notes"] = f"{payload['notes']} | no flow this run to check the reading against"
+    if payload["confidence"] in ("high", "medium") and cfs and usgs.get("flow_source") != "forecast":
         payload["baseline_level"] = payload["level"]
         payload["baseline_cfs"] = cfs
         payload["baseline_read_at_iso"] = payload["read_at_iso"]
@@ -4359,6 +4672,7 @@ def main(reread=False):
         "image_key": payload["image_key"],
         "usgs_cfs": payload.get("usgs_cfs"),
         "usgs_stage_ft": payload.get("usgs_stage_ft"),
+        "flow_source": payload.get("flow_source"),
     })
     update_preview_image(latest_key)
     print(json.dumps(payload, indent=2))
